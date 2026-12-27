@@ -1,0 +1,283 @@
+name: Stock paper scanner
+on:
+  schedule:
+    - cron: '2-59/5 13-20 * * 1-5'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: stock-paper-scanner
+  cancel-in-progress: false
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Restore paper state
+        uses: actions/cache/restore@v4
+        with:
+          path: scanner.sqlite3
+          key: stock-state-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            stock-state-
+      - name: Install dependencies
+        run: python -m pip install 'exchange-calendars>=4.5,<5' tzdata
+      - name: Run paper scanner
+        env:
+          ALPACA_KEY_ID: ${{ secrets.ALPACA_KEY_ID }}
+          ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          DATA_FEED: iex
+          VWAP_MODE: rolling14
+          POLL_SECONDS: '30'
+          RUN_SECONDS: '210'
+          STATE_DB: scanner.sqlite3
+        run: |
+          test -n "$ALPACA_KEY_ID" && test -n "$ALPACA_SECRET_KEY" && test -n "$NTFY_TOPIC" || { echo "Missing required repository secrets"; exit 1; }
+          cat > scanner.py <<'SCANNER_PY'
+          import os, json, time, sqlite3, logging
+          from datetime import datetime, timedelta, timezone, time as daytime
+          from zoneinfo import ZoneInfo
+          from urllib.request import Request, urlopen
+          from urllib.parse import urlencode
+
+          UTC = timezone.utc
+          ET = ZoneInfo("America/New_York")
+          BASE = "https://data.alpaca.markets"
+          LOG = logging.getLogger("scanner")
+
+          def stamp(s):
+              return datetime.fromisoformat(s.replace("Z", "+00:00")).astimezone(UTC)
+
+          def indicators(bars, mode="rolling14"):
+              """EMA seeded at first regular-session bar. VWAP uses provider bar VWAP."""
+              out = []
+              ema = None
+              pv = vol = 0.0
+              weighted = []
+              for b in bars:
+                  close, v = float(b["c"]), float(b["v"])
+                  if close <= 0 or v <= 0 or "vw" not in b:
+                      raise ValueError("Invalid bar or missing bar VWAP")
+                  ema = close if ema is None else 0.2 * close + 0.8 * ema
+                  p = float(b["vw"]) * v
+                  pv += p
+                  vol += v
+                  weighted.append((p, v))
+                  if mode == "session":
+                      vw = pv / vol
+                  elif mode == "rolling14":
+                      window = weighted[-14:]
+                      vw = sum(x[0] for x in window) / sum(x[1] for x in window)
+                  else:
+                      raise ValueError("VWAP_MODE must be rolling14 or session")
+                  out.append({"t": b["t"], "c": close, "v": v, "ema": ema, "vwap": vw})
+              return out
+
+          def signal(bars, mode="rolling14"):
+              # Last completed bar confirms the crossover on the preceding completed bar.
+              if len(bars) < 16:
+                  return None
+              a = indicators(bars, mode)
+              prev, cross, confirm = a[-3:]
+              if stamp(cross["t"]) - stamp(prev["t"]) != timedelta(minutes=3) or stamp(confirm["t"]) - stamp(cross["t"]) != timedelta(minutes=3):
+                  return None
+              avg = sum(x["v"] for x in a[-8:-3]) / 5
+              ratio = cross["v"] / avg
+              if ratio <= 1:
+                  return None
+              for direction, sign in (("LONG", 1), ("SHORT", -1)):
+                  if (sign*(prev["ema"]-prev["vwap"]) <= 0 and
+                      sign*(cross["ema"]-cross["vwap"]) > 0 and
+                      sign*(cross["c"]-cross["ema"]) > 0 and
+                      sign*(cross["c"]-cross["vwap"]) > 0 and
+                      sign*(confirm["c"]-confirm["ema"]) > 0 and
+                      sign*(confirm["c"]-confirm["vwap"]) > 0):
+                      distance = sign*(confirm["c"]/confirm["vwap"]-1)
+                      if not 0 <= distance <= .02:
+                          continue
+                      return {"direction": direction, "cross": cross, "confirm": confirm,
+                              "volume_ratio": ratio, "distance": distance}
+              return None
+
+          def entry_plan(sig, price, recent):
+              sign = 1 if sig["direction"] == "LONG" else -1
+              vw = sig["confirm"]["vwap"]
+              distance = sign * (price/vw-1)
+              if not 0 <= distance <= .02:
+                  return None
+              stop = min(float(b["l"]) for b in recent) if sign == 1 else max(float(b["h"]) for b in recent)
+              risk = sign * (price-stop)
+              if risk <= 0 or risk/price > .10:
+                  return None
+              return {"entry_reference": round(price, 4), "stop_reference": round(stop, 4),
+                      "target_2R": round(price+sign*2*risk, 4), "distance_pct": round(distance*100, 2)}
+
+          class API:
+              def __init__(self):
+                  self.headers = {"APCA-API-KEY-ID": os.environ["ALPACA_KEY_ID"],
+                                  "APCA-API-SECRET-KEY": os.environ["ALPACA_SECRET_KEY"]}
+              def get(self, path, params=None):
+                  url = BASE + path + (("?" + urlencode(params)) if params else "")
+                  with urlopen(Request(url, headers=self.headers), timeout=20) as r:
+                      return json.load(r)
+              def universe(self):
+                  # No paid SIP movers endpoint. User-editable fixed universe.
+                  default = "SOFI,PLTR,HOOD,RIOT,MARA,CLSK,IREN,ACHR,JOBY,ASTS,RKLB,IONQ,ASTR,UPST,AFRM,NU,DKNG,RBLX,SNAP,OPEN,LCID,RIVN,CHPT,SOUN,AI,BBAI,SMR,OKLO,MP,UUUU,CLF,FCEL,APLD,OSCR,HOOD"
+                  return [s.strip().upper() for s in os.getenv("WATCHLIST", default).split(",") if s.strip()]
+              def bars(self, symbols, start, end, feed):
+                  result = {}
+                  token = None
+                  while True:
+                      params = {"symbols": ",".join(symbols), "timeframe": "3Min",
+                                "start": start.isoformat(), "end": end.isoformat(),
+                                "feed": feed, "adjustment": "raw", "limit": 10000, "sort": "asc"}
+                      if token: params["page_token"] = token
+                      data = self.get("/v2/stocks/bars", params)
+                      for sym, bars in (data.get("bars") or {}).items():
+                          result.setdefault(sym, []).extend(bars)
+                      token = data.get("next_page_token")
+                      if not token: return result
+              def quotes(self, symbols, feed):
+                  return self.get("/v2/stocks/quotes/latest", {"symbols": ",".join(symbols), "feed": feed}).get("quotes", {})
+
+          def send_alert(message):
+              topic = os.environ.get("NTFY_TOPIC", "")
+              if not topic:
+                  LOG.warning("NTFY_TOPIC unset; alert written to local log only")
+                  return False
+              if not all(c.isalnum() or c in "-_" for c in topic):
+                  raise ValueError("Invalid ntfy topic")
+              req = Request("https://ntfy.sh/" + topic, data=message.encode(),
+                            headers={"Title": "Stock paper setup"}, method="POST")
+              with urlopen(req, timeout=20) as r:
+                  return 200 <= r.status < 300
+
+          def settle(api, db, now, feed):
+              # Paper outcomes use conservative stop-first ordering for ambiguous bars.
+              for key, sym, side, entered, entry, stop, target, deadline in db.execute(
+                  "SELECT id,symbol,side,entered,entry,stop,target,deadline FROM paper WHERE outcome IS NULL"
+              ).fetchall():
+                  start, end = stamp(entered), min(now-timedelta(seconds=10), stamp(deadline))
+                  if end <= start: continue
+                  bars = api.bars([sym], start, end, feed).get(sym, [])
+                  bars = [b for b in bars if stamp(b["t"]) >= start and stamp(b["t"])+timedelta(minutes=3) <= end]
+                  outcome = None
+                  for b in bars:
+                      long = side == "LONG"
+                      hit_stop = float(b["l"]) <= stop if long else float(b["h"]) >= stop
+                      hit_target = float(b["h"]) >= target if long else float(b["l"]) <= target
+                      if hit_stop or hit_target:
+                          outcome = ("STOP", stop) if hit_stop else ("TARGET", target)
+                          break
+                  if outcome is None and now >= stamp(deadline)+timedelta(seconds=10) and bars:
+                      outcome = ("TIME", float(bars[-1]["c"]))
+                  if outcome:
+                      label, price = outcome
+                      ret = (price/entry-1) * (1 if side == "LONG" else -1)
+                      db.execute("UPDATE paper SET outcome=?, exit_price=?, return_pct=? WHERE id=?",
+                                 (label, price, ret*100, key))
+                      db.commit()
+
+          def scan(api, db, now, session_open, session_close):
+              feed = os.getenv("DATA_FEED", "iex")
+              if feed != "iex": raise ValueError("Free edition requires DATA_FEED=iex")
+              mode = os.getenv("VWAP_MODE", "rolling14")
+              settle(api, db, now, feed)
+              symbols = sorted(set(api.universe() + [s.strip().upper() for s in os.getenv("WATCHLIST", "").split(",") if s.strip()]))
+              # Use bars only after their full interval plus a small publication buffer.
+              cutoff = now - timedelta(seconds=10)
+              found = []
+              for i in range(0, len(symbols), 40):
+                  batch = symbols[i:i+40]
+                  allbars = api.bars(batch, session_open, cutoff, feed)
+                  for sym, raw in allbars.items():
+                      bars = [b for b in raw if session_open <= stamp(b["t"]) and stamp(b["t"])+timedelta(minutes=3) <= cutoff]
+                      if not bars or now - (stamp(bars[-1]["t"])+timedelta(minutes=3)) > timedelta(seconds=150):
+                          continue
+                      try: sig = signal(bars, mode)
+                      except (ValueError, KeyError, ZeroDivisionError): continue
+                      if sig:
+                          key = sym + ":" + sig["direction"] + ":" + sig["cross"]["t"]
+                          if not db.execute("SELECT 1 FROM alerts WHERE id=?", (key,)).fetchone():
+                              found.append((sym, key, sig, bars[-3:]))
+              if not found: return
+              quotes = api.quotes([x[0] for x in found], feed)
+              ranked = []
+              for sym, key, sig, recent in found:
+                  q = quotes.get(sym, {})
+                  try:
+                      bid, ask = float(q["bp"]), float(q["ap"])
+                      age = (now-stamp(q["t"])).total_seconds()
+                      if bid <= 0 or ask < bid or age < -5 or age > 60: continue
+                      spread = (ask-bid)/((ask+bid)/2)
+                      if spread > .01: continue
+                      price = ask if sig["direction"] == "LONG" else bid
+                      plan = entry_plan(sig, price, recent)
+                      if not plan: continue
+                      ranked.append((sig["volume_ratio"]/(1+100*spread), sym, key, sig, plan, spread))
+                  except (KeyError, ValueError, ZeroDivisionError): continue
+              for _, sym, key, sig, plan, spread in sorted(ranked, reverse=True):
+                  msg = (f'{sym} {sig["direction"]} PAPER IEX | cross {sig["cross"]["t"]} UTC | '
+                         f'EMA {sig["confirm"]["ema"]:.4f} VWAP {sig["confirm"]["vwap"]:.4f} ({mode}) | '
+                         f'vol {sig["volume_ratio"]:.2f}x | spread {spread*100:.2f}% | {plan}. '
+                         'Quote reference only; short borrow unverified. No order placed.')
+                  LOG.info(msg)
+                  if send_alert(msg):
+                      db.execute("INSERT OR IGNORE INTO alerts VALUES (?,?)", (key, msg))
+                      deadline = min(now + timedelta(minutes=30), session_close)
+                      db.execute("INSERT OR IGNORE INTO paper (id,symbol,side,entered,entry,stop,target,deadline) VALUES (?,?,?,?,?,?,?,?)",
+                                 (key,sym,sig["direction"],now.isoformat(),plan["entry_reference"],
+                                  plan["stop_reference"],plan["target_2R"],deadline.isoformat()))
+                      db.commit()
+
+          def main():
+              import exchange_calendars as xc
+              import pandas as pd
+              logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+              cal = xc.get_calendar("XNYS")
+              api = API()
+              db = sqlite3.connect(os.getenv("STATE_DB", "scanner.sqlite3"))
+              db.execute("CREATE TABLE IF NOT EXISTS alerts (id TEXT PRIMARY KEY, message TEXT)")
+              db.execute("CREATE TABLE IF NOT EXISTS paper (id TEXT PRIMARY KEY,symbol TEXT,side TEXT,entered TEXT,entry REAL,stop REAL,target REAL,deadline TEXT,outcome TEXT,exit_price REAL,return_pct REAL)")
+              end_time = time.monotonic() + int(os.getenv("RUN_SECONDS", "210"))
+              while time.monotonic() < end_time:
+                  try:
+                      now = datetime.now(UTC)
+                      date = pd.Timestamp(now.astimezone(ET).date())
+                      if cal.is_session(date):
+                          op = cal.session_open(date).to_pydatetime()
+                          cl = cal.session_close(date).to_pydatetime()
+                          if op <= now < cl:
+                              scan(api, db, now, op, cl)
+                  except Exception:
+                      LOG.error("Scan failed; check credentials, data entitlement and connectivity")
+                  time.sleep(max(5, int(os.getenv("POLL_SECONDS", "30"))))
+
+          if __name__ == "__main__":
+              main()
+          SCANNER_PY
+          python -u scanner.py
+      - name: Save paper state
+        uses: actions/cache/save@v4
+        with:
+          path: scanner.sqlite3
+          key: stock-state-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Summarize paper results
+        if: always()
+        run: |
+          python - <<'PY'
+          import sqlite3, os
+          if not os.path.exists("scanner.sqlite3"):
+              print("No paper state available.")
+              raise SystemExit()
+          db = sqlite3.connect("scanner.sqlite3")
+          rows = db.execute("SELECT outcome, COUNT(*), AVG(return_pct) FROM paper GROUP BY outcome").fetchall()
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write("## Paper results\n\n| Outcome | Count | Mean return % |\n|---|---:|---:|\n")
+              for outcome, count, ret in rows:
+                  f.write(f"| {outcome or 'OPEN'} | {count} | {ret if ret is not None else '—'} |\n")
+          PY
