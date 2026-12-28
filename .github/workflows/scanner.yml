@@ -118,8 +118,8 @@ jobs:
 
           class API:
               def __init__(self):
-                  self.headers = {"APCA-API-KEY-ID": os.environ["ALPACA_KEY_ID"],
-                                  "APCA-API-SECRET-KEY": os.environ["ALPACA_SECRET_KEY"]}
+                  self.headers = {"APCA-API-KEY-ID": os.environ["ALPACA_KEY_ID"].strip(),
+                                  "APCA-API-SECRET-KEY": os.environ["ALPACA_SECRET_KEY"].strip()}
               def get(self, path, params=None):
                   url = BASE + path + (("?" + urlencode(params)) if params else "")
                   with urlopen(Request(url, headers=self.headers), timeout=20) as r:
@@ -175,7 +175,7 @@ jobs:
                   return self.get("/v2/stocks/quotes/latest", {"symbols": ",".join(symbols), "feed": feed}).get("quotes", {})
 
           def send_alert(message):
-              topic = os.environ.get("NTFY_TOPIC", "")
+              topic = os.environ.get("NTFY_TOPIC", "").strip()
               if not topic:
                   LOG.warning("NTFY_TOPIC unset; alert written to local log only")
                   return False
