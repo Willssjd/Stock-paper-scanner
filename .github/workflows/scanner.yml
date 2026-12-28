@@ -32,14 +32,15 @@ jobs:
         env:
           ALPACA_KEY_ID: ${{ secrets.ALPACA_KEY_ID }}
           ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
-          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           DATA_FEED: iex
           VWAP_MODE: session
           POLL_SECONDS: '30'
           RUN_SECONDS: '19800'
           STATE_DB: scanner_orb_v1.sqlite3
         run: |
-          test -n "$ALPACA_KEY_ID" && test -n "$ALPACA_SECRET_KEY" && test -n "$NTFY_TOPIC" || { echo "Missing required repository secrets"; exit 1; }
+          test -n "$ALPACA_KEY_ID" && test -n "$ALPACA_SECRET_KEY" && test -n "$TELEGRAM_BOT_TOKEN" && test -n "$TELEGRAM_CHAT_ID" || { echo "Missing required repository secrets"; exit 1; }
           cat > scanner.py <<'SCANNER_PY'
           import os, json, time, sqlite3, logging
           from datetime import datetime, timedelta, timezone, time as daytime
@@ -193,16 +194,20 @@ jobs:
                   return self.get("/v2/stocks/quotes/latest", {"symbols": ",".join(symbols), "feed": feed}).get("quotes", {})
 
           def send_alert(message):
-              topic = os.environ.get("NTFY_TOPIC", "").strip()
-              if not topic:
-                  LOG.warning("NTFY_TOPIC unset; alert written to local log only")
+              token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+              chat = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+              if not token or not chat:
+                  LOG.error("Telegram secrets missing")
                   return False
-              if not all(c.isalnum() or c in "-_" for c in topic):
-                  raise ValueError("Invalid ntfy topic")
-              req = Request("https://ntfy.sh/" + topic, data=message.encode(),
-                            headers={"Title": "Stock paper setup"}, method="POST")
-              with urlopen(req, timeout=20) as r:
-                  return 200 <= r.status < 300
+              payload = json.dumps({"chat_id": chat, "text": message}).encode()
+              req = Request("https://api.telegram.org/bot" + token + "/sendMessage",
+                            data=payload, headers={"Content-Type": "application/json"}, method="POST")
+              try:
+                  with urlopen(req, timeout=20) as response:
+                      return bool(json.loads(response.read()).get("ok"))
+              except Exception as exc:
+                  LOG.error("Telegram delivery failed (%s)", type(exc).__name__)
+                  return False
 
           def settle(api, db, now, feed):
               # Paper outcomes use conservative stop-first ordering for ambiguous bars.
