@@ -333,18 +333,54 @@ jobs:
         with:
           path: scanner_orb_v1.sqlite3
           key: stock-orb-v1-${{ github.run_id }}-${{ github.run_attempt }}
-      - name: Summarize paper results
+      - name: Build paper-trade tracker
         if: always()
         run: |
           python - <<'PY'
-          import sqlite3, os
-          if not os.path.exists("scanner_orb_v1.sqlite3"):
-              print("No paper state available.")
-              raise SystemExit()
-          db = sqlite3.connect("scanner_orb_v1.sqlite3")
-          rows = db.execute("SELECT outcome, COUNT(*), AVG(return_pct) FROM paper GROUP BY outcome").fetchall()
-          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
-              f.write("## Paper results\n\n| Outcome | Count | Mean return % |\n|---|---:|---:|\n")
-              for outcome, count, ret in rows:
-                  f.write(f"| {outcome or 'OPEN'} | {count} | {ret if ret is not None else '—'} |\n")
+          import csv, os, sqlite3
+          from pathlib import Path
+          path = Path('scanner_orb_v1.sqlite3')
+          if not path.exists():
+              print('No paper state available.')
+              raise SystemExit(0)
+          db = sqlite3.connect(f'file:{path}?mode=ro', uri=True)
+          rows = db.execute('SELECT id,symbol,side,entered,entry,stop,target,deadline,outcome,exit_price,return_pct FROM paper ORDER BY entered,id').fetchall()
+          closed = [r for r in rows if r[8] is not None and r[10] is not None]
+          wins = sum(r[10] > 0 for r in closed)
+          losses = sum(r[10] < 0 for r in closed)
+          flat = len(closed) - wins - losses
+          def r_multiple(r):
+              if r[9] is None or not r[4] or r[5] is None: return None
+              risk = abs(r[4] - r[5])
+              return ((r[9] - r[4]) * (1 if r[2] == 'LONG' else -1) / risk) if risk else None
+          with open('paper-tracker.csv', 'w', newline='', encoding='utf-8') as f:
+              w = csv.writer(f)
+              w.writerow(['signal_id','symbol','side','entered_utc','entry_reference','stop','target','deadline_utc','outcome','exit_reference','return_pct','R'])
+              for r in rows:
+                  m = r_multiple(r)
+                  w.writerow([*r[:8], r[8] or 'OPEN', r[9], round(r[10], 4) if r[10] is not None else '', round(m, 3) if m is not None else ''])
+          rr = [r_multiple(r) for r in closed if r_multiple(r) is not None]
+          nl = chr(10)
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as f:
+              f.write('## Paper-trade tracker' + nl + nl)
+              f.write(f'Closed **{len(closed)}** · Wins **{wins}** · Losses **{losses}** · Flat **{flat}** · Open **{len(rows)-len(closed)}**' + nl + nl)
+              rate = f'{100*wins/len(closed):.1f}%' if closed else 'N/A'
+              avg = f'{sum(r[10] for r in closed)/len(closed):+.2f}%' if closed else 'N/A'
+              total = f'{sum(rr):+.2f}' if rr else 'N/A'
+              f.write(f'Win rate **{rate}** · Mean return **{avg}** · Total R **{total}**' + nl + nl)
+              f.write('| Ticker | Side | Entry ref | Stop | Target | Outcome | Return | R |' + nl)
+              f.write('|---|---|---:|---:|---:|---|---:|---:|' + nl)
+              for r in rows:
+                  ret = f'{r[10]:+.2f}%' if r[10] is not None else '—'
+                  m = r_multiple(r)
+                  rtext = f'{m:+.2f}' if m is not None else '—'
+                  f.write(f'| {r[1]} | {r[2]} | {r[4]:.4f} | {r[5]:.4f} | {r[6]:.4f} | {r[8] or "OPEN"} | {ret} | {rtext} |' + nl)
+              f.write(nl + 'Paper estimates use IEX bars and reference prices. Same-bar stop/target ties count as stops. Fees, slippage and actual fills are excluded.' + nl)
+              f.write(nl + '### Historical reference (excluded from metrics)' + nl + 'SPPL LONG · Dec 28 · Entry reference $3.07 · Stop $2.97 · Target $3.27. Target hit reported by user; execution and stop order unverified.' + nl)
           PY
+      - name: Upload paper tracker CSV
+        if: always() && hashFiles('paper-tracker.csv') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: paper-tracker
+          path: paper-tracker.csv
