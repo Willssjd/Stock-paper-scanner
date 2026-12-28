@@ -125,9 +125,39 @@ jobs:
                   with urlopen(Request(url, headers=self.headers), timeout=20) as r:
                       return json.load(r)
               def universe(self):
-                  # No paid SIP movers endpoint. User-editable fixed universe.
-                  default = "SOFI,PLTR,HOOD,RIOT,MARA,CLSK,IREN,ACHR,JOBY,ASTS,RKLB,IONQ,ASTR,UPST,AFRM,NU,DKNG,RBLX,SNAP,OPEN,LCID,RIVN,CHPT,SOUN,AI,BBAI,SMR,OKLO,MP,UUUU,CLF,FCEL,APLD,OSCR,HOOD"
-                  return [s.strip().upper() for s in os.getenv("WATCHLIST", default).split(",") if s.strip()]
+                  now = time.monotonic()
+                  if now - getattr(self, '_rank_time', -1000) < 240:
+                      return self._ranked
+                  try:
+                      data = self.get('/v1beta1/screener/stocks/movers', {'top': 50})
+                      ranked = [x['symbol'] for x in data.get('gainers', []) if x.get('percent_change', 0) > 0]
+                      if not ranked: raise ValueError('Empty movers response')
+                      source = 'Alpaca movers'
+                  except Exception as exc:
+                      LOG.warning('Movers unavailable (%s); ranking IEX snapshots', type(exc).__name__)
+                      if not hasattr(self, '_assets'):
+                          url = 'https://paper-api.alpaca.markets/v2/assets?' + urlencode({'status':'active','asset_class':'us_equity'})
+                          with urlopen(Request(url, headers=self.headers), timeout=20) as r:
+                              assets = json.load(r)
+                          self._assets = sorted({a['symbol'] for a in assets if a.get('tradable') and a.get('exchange') in ('NYSE','NASDAQ','AMEX','ARCA','BATS','IEX') and a['symbol'].isalpha() and len(a['symbol']) <= 5})
+                      moves = []
+                      today = datetime.now(ET).date()
+                      for i in range(0, len(self._assets), 100):
+                          snaps = self.get('/v2/stocks/snapshots', {'symbols': ','.join(self._assets[i:i+100]), 'feed':'iex'})
+                          for sym, snap in snaps.items():
+                              try:
+                                  trade = snap['latestTrade']; prev = float(snap['prevDailyBar']['c'])
+                                  if stamp(trade['t']).astimezone(ET).date() != today or prev <= 0: continue
+                                  change = float(trade['p']) / prev - 1
+                                  if change > 0: moves.append((change, sym))
+                              except (KeyError, TypeError, ValueError, ZeroDivisionError): continue
+                          time.sleep(0.4)
+                      ranked = [sym for _, sym in sorted(moves, reverse=True)[:50]]
+                      source = 'IEX snapshot estimate'
+                  self._ranked = ranked
+                  self._rank_time = time.monotonic()
+                  LOG.info('Top gainers source=%s count=%d symbols=%s', source, len(ranked), ','.join(ranked))
+                  return ranked
               def bars(self, symbols, start, end, feed):
                   result = {}
                   token = None
@@ -187,7 +217,7 @@ jobs:
               if feed != "iex": raise ValueError("Free edition requires DATA_FEED=iex")
               mode = os.getenv("VWAP_MODE", "rolling14")
               settle(api, db, now, feed)
-              symbols = sorted(set(api.universe() + [s.strip().upper() for s in os.getenv("WATCHLIST", "").split(",") if s.strip()]))
+              symbols = api.universe()
               # Use bars only after their full interval plus a small publication buffer.
               cutoff = now - timedelta(seconds=10)
               found = []
@@ -204,6 +234,7 @@ jobs:
                           key = sym + ":" + sig["direction"] + ":" + sig["cross"]["t"]
                           if not db.execute("SELECT 1 FROM alerts WHERE id=?", (key,)).fetchone():
                               found.append((sym, key, sig, bars[-3:]))
+              LOG.info("Scan checked %d top gainers; %d new crossover candidates", len(symbols), len(found))
               if not found: return
               quotes = api.quotes([x[0] for x in found], feed)
               ranked = []
