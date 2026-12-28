@@ -285,7 +285,7 @@ jobs:
                           if op <= now < cl:
                               scan(api, db, now, op, cl)
                   except Exception:
-                      LOG.error("Scan failed; check credentials, data entitlement and connectivity")
+                      LOG.exception("Scan failed; check credentials, data entitlement and connectivity")
                   time.sleep(max(5, int(os.getenv("POLL_SECONDS", "30"))))
 
           if __name__ == "__main__":
