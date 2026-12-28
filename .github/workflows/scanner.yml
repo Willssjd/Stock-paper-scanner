@@ -22,10 +22,10 @@ jobs:
       - name: Restore paper state
         uses: actions/cache/restore@v4
         with:
-          path: scanner.sqlite3
-          key: stock-state-${{ github.run_id }}-${{ github.run_attempt }}
+          path: scanner_orb_v1.sqlite3
+          key: stock-orb-v1-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            stock-state-
+            stock-orb-v1-
       - name: Install dependencies
         run: python -m pip install 'exchange-calendars>=4.5,<5' tzdata
       - name: Run paper scanner
@@ -34,10 +34,10 @@ jobs:
           ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           DATA_FEED: iex
-          VWAP_MODE: rolling14
+          VWAP_MODE: session
           POLL_SECONDS: '30'
           RUN_SECONDS: '19800'
-          STATE_DB: scanner.sqlite3
+          STATE_DB: scanner_orb_v1.sqlite3
         run: |
           test -n "$ALPACA_KEY_ID" && test -n "$ALPACA_SECRET_KEY" && test -n "$NTFY_TOPIC" || { echo "Missing required repository secrets"; exit 1; }
           cat > scanner.py <<'SCANNER_PY'
@@ -55,69 +55,76 @@ jobs:
           def stamp(s):
               return datetime.fromisoformat(s.replace("Z", "+00:00")).astimezone(UTC)
 
-          def indicators(bars, mode="rolling14"):
-              """EMA seeded at first regular-session bar. VWAP uses provider bar VWAP."""
-              out = []
-              ema = None
-              pv = vol = 0.0
-              weighted = []
-              for b in bars:
-                  close, v = float(b["c"]), float(b["v"])
-                  if close <= 0 or v <= 0 or "vw" not in b:
-                      raise ValueError("Invalid bar or missing bar VWAP")
-                  ema = close if ema is None else 0.2 * close + 0.8 * ema
-                  p = float(b["vw"]) * v
-                  pv += p
-                  vol += v
-                  weighted.append((p, v))
-                  if mode == "session":
-                      vw = pv / vol
-                  elif mode == "rolling14":
-                      window = weighted[-14:]
-                      vw = sum(x[0] for x in window) / sum(x[1] for x in window)
-                  else:
-                      raise ValueError("VWAP_MODE must be rolling14 or session")
-                  out.append({"t": b["t"], "c": close, "v": v, "ema": ema, "vwap": vw})
-              return out
-
-          def signal(bars, mode="rolling14"):
-              # Last completed bar confirms the crossover on the preceding completed bar.
-              if len(bars) < 16:
+          def signal(bars, mode='session'):
+              # Five-minute regular-session opening range, breakout, then retest.
+              if mode != 'session' or len(bars) < 5:
                   return None
-              a = indicators(bars, mode)
-              prev, cross, confirm = a[-3:]
-              if stamp(cross["t"]) - stamp(prev["t"]) != timedelta(minutes=3) or stamp(confirm["t"]) - stamp(cross["t"]) != timedelta(minutes=3):
+              ts = [stamp(b['t']) for b in bars]
+              first = ts[0].astimezone(ET)
+              if (first.hour, first.minute) != (9, 30):
                   return None
-              avg = sum(x["v"] for x in a[-8:-3]) / 5
-              ratio = cross["v"] / avg
-              if ratio <= 1:
+              if any(y-x != timedelta(minutes=5) for x,y in zip(ts, ts[1:])):
                   return None
-              for direction, sign in (("LONG", 1), ("SHORT", -1)):
-                  if (sign*(prev["ema"]-prev["vwap"]) <= 0 and
-                      sign*(cross["ema"]-cross["vwap"]) > 0 and
-                      sign*(cross["c"]-cross["ema"]) > 0 and
-                      sign*(cross["c"]-cross["vwap"]) > 0 and
-                      sign*(confirm["c"]-confirm["ema"]) > 0 and
-                      sign*(confirm["c"]-confirm["vwap"]) > 0):
-                      distance = sign*(confirm["c"]/confirm["vwap"]-1)
-                      if not 0 <= distance <= .02:
+              try:
+                  high = max(float(b['h']) for b in bars[:3])
+                  low = min(float(b['l']) for b in bars[:3])
+                  if low <= 0 or high <= low:
+                      return None
+                  points = []
+                  ema = None
+                  pv = volume = 0.0
+                  for b in bars:
+                      c, v, vw = float(b['c']), float(b['v']), float(b['vw'])
+                      if min(c, v, vw) <= 0:
+                          return None
+                      ema = c if ema is None else 0.2*c + 0.8*ema
+                      pv += vw*v
+                      volume += v
+                      points.append({'t': b['t'], 'c': c, 'v': v, 'ema': ema, 'vwap': pv/volume})
+                  prev, breakout, retest = points[-3:]
+                  if len(bars)-2 < 3:
+                      return None
+                  baseline = sum(p['v'] for p in points[max(0,len(points)-7):-2])
+                  n = len(points[max(0,len(points)-7):-2])
+                  ratio = breakout['v'] / (baseline/n)
+                  if ratio < 1.5:
+                      return None
+                  b = bars[-1]
+                  for direction, sign, level in [('LONG',1,high),('SHORT',-1,low)]:
+                      if sign*(prev['c']-level) > 0 or sign*(breakout['c']-level) <= 0:
                           continue
-                      return {"direction": direction, "cross": cross, "confirm": confirm,
-                              "volume_ratio": ratio, "distance": distance}
+                      # Require a retest near the boundary and a close back outside.
+                      touch = float(b['l'] if sign == 1 else b['h'])
+                      if abs(touch/level-1) > .0015:
+                          continue
+                      if not (sign*(retest['c']-level) > 0 and
+                              sign*(retest['c']-retest['ema']) > 0 and
+                              sign*(retest['ema']-retest['vwap']) > 0 and
+                              sign*(retest['c']-breakout['c']) >= -abs(level)*.002):
+                          continue
+                      if not 0 <= sign*(retest['c']/level-1) <= .01:
+                          continue
+                      return {'direction':direction, 'cross':breakout, 'confirm':retest,
+                              'volume_ratio':ratio, 'level':level, 'retest_extreme':touch}
+              except (KeyError, TypeError, ValueError, ZeroDivisionError):
+                  return None
               return None
 
           def entry_plan(sig, price, recent):
-              sign = 1 if sig["direction"] == "LONG" else -1
-              vw = sig["confirm"]["vwap"]
-              distance = sign * (price/vw-1)
-              if not 0 <= distance <= .02:
+              sign = 1 if sig['direction'] == 'LONG' else -1
+              level = sig['level']
+              distance = sign*(price/level-1)
+              if not 0 <= distance <= .01:
                   return None
-              stop = min(float(b["l"]) for b in recent) if sign == 1 else max(float(b["h"]) for b in recent)
-              risk = sign * (price-stop)
-              if risk <= 0 or risk/price > .10:
+              if sign*(price-sig['confirm']['ema']) <= 0 or sign*(price-sig['confirm']['vwap']) <= 0:
                   return None
-              return {"entry_reference": round(price, 4), "stop_reference": round(stop, 4),
-                      "target_2R": round(price+sign*2*risk, 4), "distance_pct": round(distance*100, 2)}
+              stop = sig['retest_extreme'] - sign*level*.001
+              risk = sign*(price-stop)
+              if risk <= 0 or risk/price > .03:
+                  return None
+              return {'entry_reference':round(price,4), 'stop_reference':round(stop,4),
+                      'target_2R':round(price+sign*2*risk,4), 'distance_pct':round(distance*100,2)}
+
 
           class API:
               def __init__(self):
@@ -165,7 +172,7 @@ jobs:
                   result = {}
                   token = None
                   while True:
-                      params = {"symbols": ",".join(symbols), "timeframe": "3Min",
+                      params = {"symbols": ",".join(symbols), "timeframe": "5Min",
                                 "start": start.isoformat(), "end": end.isoformat(),
                                 "feed": feed, "adjustment": "raw", "limit": 10000, "sort": "asc"}
                       if token: params["page_token"] = token
@@ -197,7 +204,7 @@ jobs:
                   start, end = stamp(entered), min(now-timedelta(seconds=10), stamp(deadline))
                   if end <= start: continue
                   bars = api.bars([sym], start, end, feed).get(sym, [])
-                  bars = [b for b in bars if stamp(b["t"]) >= start and stamp(b["t"])+timedelta(minutes=3) <= end]
+                  bars = [b for b in bars if stamp(b["t"]) >= start and stamp(b["t"])+timedelta(minutes=5) <= end]
                   outcome = None
                   for b in bars:
                       long = side == "LONG"
@@ -218,7 +225,7 @@ jobs:
           def scan(api, db, now, session_open, session_close):
               feed = os.getenv("DATA_FEED", "iex")
               if feed != "iex": raise ValueError("Free edition requires DATA_FEED=iex")
-              mode = os.getenv("VWAP_MODE", "rolling14")
+              mode = os.getenv("VWAP_MODE", "session")
               settle(api, db, now, feed)
               symbols = api.universe()
               # Use bars only after their full interval plus a small publication buffer.
@@ -228,8 +235,8 @@ jobs:
                   batch = symbols[i:i+40]
                   allbars = api.bars(batch, session_open, cutoff, feed)
                   for sym, raw in allbars.items():
-                      bars = [b for b in raw if session_open <= stamp(b["t"]) and stamp(b["t"])+timedelta(minutes=3) <= cutoff]
-                      if not bars or now - (stamp(bars[-1]["t"])+timedelta(minutes=3)) > timedelta(seconds=150):
+                      bars = [b for b in raw if session_open <= stamp(b["t"]) and stamp(b["t"])+timedelta(minutes=5) <= cutoff]
+                      if not bars or now - (stamp(bars[-1]["t"])+timedelta(minutes=5)) > timedelta(seconds=360):
                           continue
                       try: sig = signal(bars, mode)
                       except (ValueError, KeyError, ZeroDivisionError): continue
@@ -248,14 +255,14 @@ jobs:
                       age = (now-stamp(q["t"])).total_seconds()
                       if bid <= 0 or ask < bid or age < -5 or age > 60: continue
                       spread = (ask-bid)/((ask+bid)/2)
-                      if spread > .01: continue
+                      if spread > .005: continue
                       price = ask if sig["direction"] == "LONG" else bid
                       plan = entry_plan(sig, price, recent)
                       if not plan: continue
                       ranked.append((sig["volume_ratio"]/(1+100*spread), sym, key, sig, plan, spread))
                   except (KeyError, ValueError, ZeroDivisionError): continue
               for _, sym, key, sig, plan, spread in sorted(ranked, reverse=True):
-                  msg = (f'{sym} {sig["direction"]} PAPER IEX | cross {sig["cross"]["t"]} UTC | '
+                  msg = (f'{sym} {sig["direction"]} PAPER ORB V1 IEX | breakout {sig["cross"]["t"]} UTC | '
                          f'EMA {sig["confirm"]["ema"]:.4f} VWAP {sig["confirm"]["vwap"]:.4f} ({mode}) | '
                          f'vol {sig["volume_ratio"]:.2f}x | spread {spread*100:.2f}% | {plan}. '
                          'Quote reference only; short borrow unverified. No order placed.')
@@ -274,7 +281,7 @@ jobs:
               logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
               cal = xc.get_calendar("XNYS")
               api = API()
-              db = sqlite3.connect(os.getenv("STATE_DB", "scanner.sqlite3"))
+              db = sqlite3.connect(os.getenv("STATE_DB", "scanner_orb_v1.sqlite3"))
               db.execute("CREATE TABLE IF NOT EXISTS alerts (id TEXT PRIMARY KEY, message TEXT)")
               db.execute("CREATE TABLE IF NOT EXISTS paper (id TEXT PRIMARY KEY,symbol TEXT,side TEXT,entered TEXT,entry REAL,stop REAL,target REAL,deadline TEXT,outcome TEXT,exit_price REAL,return_pct REAL)")
               now = datetime.now(UTC)
@@ -311,17 +318,17 @@ jobs:
       - name: Save paper state
         uses: actions/cache/save@v4
         with:
-          path: scanner.sqlite3
-          key: stock-state-${{ github.run_id }}-${{ github.run_attempt }}
+          path: scanner_orb_v1.sqlite3
+          key: stock-orb-v1-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Summarize paper results
         if: always()
         run: |
           python - <<'PY'
           import sqlite3, os
-          if not os.path.exists("scanner.sqlite3"):
+          if not os.path.exists("scanner_orb_v1.sqlite3"):
               print("No paper state available.")
               raise SystemExit()
-          db = sqlite3.connect("scanner.sqlite3")
+          db = sqlite3.connect("scanner_orb_v1.sqlite3")
           rows = db.execute("SELECT outcome, COUNT(*), AVG(return_pct) FROM paper GROUP BY outcome").fetchall()
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
               f.write("## Paper results\n\n| Outcome | Count | Mean return % |\n|---|---:|---:|\n")
