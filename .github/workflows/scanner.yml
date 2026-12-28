@@ -118,8 +118,8 @@ jobs:
 
           class API:
               def __init__(self):
-                  self.headers = {"APCA-API-KEY-ID": os.environ["ALPACA_KEY_ID"].strip(),
-                                  "APCA-API-SECRET-KEY": os.environ["ALPACA_SECRET_KEY"].strip()}
+                  self.headers = {"APCA-API-KEY-ID": "".join(os.environ["ALPACA_KEY_ID"].split()),
+                                  "APCA-API-SECRET-KEY": "".join(os.environ["ALPACA_SECRET_KEY"].split())}
               def get(self, path, params=None):
                   url = BASE + path + (("?" + urlencode(params)) if params else "")
                   with urlopen(Request(url, headers=self.headers), timeout=20) as r:
@@ -284,8 +284,8 @@ jobs:
                           cl = cal.session_close(date).to_pydatetime()
                           if op <= now < cl:
                               scan(api, db, now, op, cl)
-                  except Exception:
-                      LOG.exception("Scan failed; check credentials, data entitlement and connectivity")
+                  except Exception as exc:
+                      LOG.error("Scan failed: %s (HTTP status %s)", type(exc).__name__, getattr(exc, "code", None))
                   time.sleep(max(5, int(os.getenv("POLL_SECONDS", "30"))))
 
           if __name__ == "__main__":
