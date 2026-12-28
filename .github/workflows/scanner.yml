@@ -1,7 +1,10 @@
 name: Stock paper scanner
 on:
   schedule:
-    - cron: '2-59/5 13-20 * * 1-5'
+    # UTC starts cover US daylight saving time; serialized jobs bridge the session.
+    - cron: '30 13 * * 1-5'
+    - cron: '45 18 * * 1-5'
+    - cron: '45 19 * * 1-5'
   workflow_dispatch:
 permissions:
   contents: read
@@ -11,7 +14,7 @@ concurrency:
 jobs:
   scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 350
     steps:
       - uses: actions/setup-python@v5
         with:
@@ -33,7 +36,7 @@ jobs:
           DATA_FEED: iex
           VWAP_MODE: rolling14
           POLL_SECONDS: '30'
-          RUN_SECONDS: '210'
+          RUN_SECONDS: '19800'
           STATE_DB: scanner.sqlite3
         run: |
           test -n "$ALPACA_KEY_ID" && test -n "$ALPACA_SECRET_KEY" && test -n "$NTFY_TOPIC" || { echo "Missing required repository secrets"; exit 1; }
@@ -274,19 +277,32 @@ jobs:
               db = sqlite3.connect(os.getenv("STATE_DB", "scanner.sqlite3"))
               db.execute("CREATE TABLE IF NOT EXISTS alerts (id TEXT PRIMARY KEY, message TEXT)")
               db.execute("CREATE TABLE IF NOT EXISTS paper (id TEXT PRIMARY KEY,symbol TEXT,side TEXT,entered TEXT,entry REAL,stop REAL,target REAL,deadline TEXT,outcome TEXT,exit_price REAL,return_pct REAL)")
-              end_time = time.monotonic() + int(os.getenv("RUN_SECONDS", "210"))
+              now = datetime.now(UTC)
+              date = pd.Timestamp(now.astimezone(ET).date())
+              if not cal.is_session(date):
+                  LOG.info("Market holiday; no session")
+                  return
+              op = cal.session_open(date).to_pydatetime()
+              cl = cal.session_close(date).to_pydatetime()
+              if now >= cl or now < op - timedelta(minutes=65):
+                  LOG.info("Outside session window; exiting")
+                  return
+              end_time = time.monotonic() + int(os.getenv("RUN_SECONDS", "19800"))
+              interval = max(5, int(os.getenv("POLL_SECONDS", "30")))
+              LOG.info("Session worker started; market close %s", cl.isoformat())
               while time.monotonic() < end_time:
-                  try:
-                      now = datetime.now(UTC)
-                      date = pd.Timestamp(now.astimezone(ET).date())
-                      if cal.is_session(date):
-                          op = cal.session_open(date).to_pydatetime()
-                          cl = cal.session_close(date).to_pydatetime()
-                          if op <= now < cl:
-                              scan(api, db, now, op, cl)
-                  except Exception as exc:
-                      LOG.error("Scan failed: %s (HTTP status %s)", type(exc).__name__, getattr(exc, "code", None))
-                  time.sleep(max(5, int(os.getenv("POLL_SECONDS", "30"))))
+                  tick = time.monotonic()
+                  now = datetime.now(UTC)
+                  if now >= cl:
+                      LOG.info("Market closed; session worker exiting")
+                      return
+                  if now >= op:
+                      try:
+                          scan(api, db, now, op, cl)
+                      except Exception as exc:
+                          LOG.error("Scan failed: %s (HTTP status %s)", type(exc).__name__, getattr(exc, "code", None))
+                  time.sleep(max(0, interval - (time.monotonic() - tick)))
+              LOG.info("Session worker reached its time limit")
 
           if __name__ == "__main__":
               main()
