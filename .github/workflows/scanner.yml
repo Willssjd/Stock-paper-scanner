@@ -37,6 +37,7 @@ jobs:
           DATA_FEED: iex
           VWAP_MODE: session
           POLL_SECONDS: '30'
+          GAINER_LIMIT: '150'
           RUN_SECONDS: '19800'
           STATE_DB: scanner_orb_v1.sqlite3
         run: |
@@ -141,41 +142,39 @@ jobs:
                   now = time.monotonic()
                   if now - getattr(self, '_rank_time', -1000) < 240:
                       return self._ranked
-                  try:
-                      data = self.get('/v1beta1/screener/stocks/movers', {'top': 50})
-                      ranked = [x['symbol'] for x in data.get('gainers', []) if x.get('percent_change', 0) > 0]
-                      if not ranked: raise ValueError('Empty movers response')
-                      source = 'Alpaca movers'
-                  except Exception as exc:
-                      LOG.warning('Movers unavailable (%s); ranking IEX snapshots', type(exc).__name__)
-                      if not hasattr(self, '_assets'):
-                          url = 'https://paper-api.alpaca.markets/v2/assets?' + urlencode({'status':'active','asset_class':'us_equity'})
-                          with urlopen(Request(url, headers=self.headers), timeout=20) as r:
-                              assets = json.load(r)
-                          self._assets = sorted({a['symbol'] for a in assets if a.get('tradable') and a.get('exchange') in ('NYSE','NASDAQ','AMEX','ARCA','BATS','IEX') and a['symbol'].isalpha() and len(a['symbol']) <= 5})
-                      moves = []
-                      today = datetime.now(ET).date()
-                      for i in range(0, len(self._assets), 100):
-                          snaps = self.get('/v2/stocks/snapshots', {'symbols': ','.join(self._assets[i:i+100]), 'feed':'iex'})
-                          for sym, snap in snaps.items():
-                              try:
-                                  trade = snap['latestTrade']; prev = float(snap['prevDailyBar']['c'])
-                                  if stamp(trade['t']).astimezone(ET).date() != today or prev <= 0: continue
-                                  change = float(trade['p']) / prev - 1
-                                  if change > 0: moves.append((change, sym))
-                              except (KeyError, TypeError, ValueError, ZeroDivisionError): continue
-                          time.sleep(0.4)
-                      ranked = [sym for _, sym in sorted(moves, reverse=True)[:50]]
-                      source = 'IEX snapshot estimate'
-                  if not hasattr(self, '_common'):
+                  if not hasattr(self, '_assets'):
                       url = 'https://paper-api.alpaca.markets/v2/assets?' + urlencode({'status':'active','asset_class':'us_equity'})
                       with urlopen(Request(url, headers=self.headers), timeout=20) as r:
                           assets = json.load(r)
-                      self._common = {a['symbol'] for a in assets if a.get('tradable') and a['symbol'].isalpha() and len(a['symbol']) <= 5 and not any(w in a.get('name','').lower() for w in (' warrant', ' right', ' unit', ' preferred'))}
-                  ranked = [s for s in ranked if s in self._common]
+                      self._assets = sorted({a['symbol'] for a in assets if a.get('tradable') and a.get('exchange') in ('NYSE','NASDAQ','AMEX','ARCA','BATS','IEX') and a['symbol'].isalpha() and len(a['symbol']) <= 5 and not any(w in a.get('name','').lower() for w in (' warrant', ' right', ' unit', ' preferred'))})
+                  moves = []
+                  today = datetime.now(ET).date()
+                  failed = 0
+                  for i in range(0, len(self._assets), 100):
+                      try:
+                          snaps = self.get('/v2/stocks/snapshots', {'symbols': ','.join(self._assets[i:i+100]), 'feed':'iex'})
+                      except Exception as exc:
+                          failed += 1
+                          LOG.warning('Snapshot batch failed (%s)', type(exc).__name__)
+                          time.sleep(0.4)
+                          continue
+                      for sym, snap in snaps.items():
+                          try:
+                              trade = snap['latestTrade']; prev = float(snap['prevDailyBar']['c'])
+                              if stamp(trade['t']).astimezone(ET).date() != today or prev <= 0: continue
+                              change = float(trade['p']) / prev - 1
+                              if change > 0: moves.append((change, sym))
+                          except (KeyError, TypeError, ValueError, ZeroDivisionError): continue
+                      time.sleep(0.4)
+                  limit = max(50, min(250, int(os.getenv('GAINER_LIMIT', '150'))))
+                  ranked = [sym for _, sym in sorted(moves, reverse=True)[:limit]]
+                  if not ranked:
+                      LOG.warning('No fresh IEX gainers; using Alpaca movers fallback')
+                      data = self.get('/v1beta1/screener/stocks/movers', {'top': 50})
+                      ranked = [x['symbol'] for x in data.get('gainers', []) if x.get('percent_change', 0) > 0 and x['symbol'] in self._assets]
                   self._ranked = ranked
                   self._rank_time = time.monotonic()
-                  LOG.info('Top gainers source=%s count=%d symbols=%s', source, len(ranked), ','.join(ranked))
+                  LOG.info('Top gainers source=IEX snapshots count=%d universe=%d failed_batches=%d symbols=%s', len(ranked), len(self._assets), failed, ','.join(ranked))
                   return ranked
               def bars(self, symbols, start, end, feed):
                   result = {}
