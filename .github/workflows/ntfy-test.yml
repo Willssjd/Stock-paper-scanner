@@ -1,0 +1,17 @@
+name: Test ntfy notification
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Send test to scanner topic
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+        run: |
+          topic=$(printf '%s' "$NTFY_TOPIC" | xargs)
+          test -n "$topic" || { echo 'Missing topic'; exit 1; }
+          curl --fail --silent --show-error -H 'Title: Stock paper setup' --data-binary 'TEST ALERT - Your stock scanner ntfy connection is working. No trade signal.' "https://ntfy.sh/$topic" > /dev/null
+          echo 'Test push accepted by ntfy.'
