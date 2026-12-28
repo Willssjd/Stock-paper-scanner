@@ -66,6 +66,8 @@ jobs:
               if any(y-x != timedelta(minutes=5) for x,y in zip(ts, ts[1:])):
                   return None
               try:
+                  if float(bars[-1]['c']) < 2 or float(bars[-2]['c'])*float(bars[-2]['v']) < 100000:
+                      return None
                   high = max(float(b['h']) for b in bars[:3])
                   low = min(float(b['l']) for b in bars[:3])
                   if low <= 0 or high <= low:
@@ -164,6 +166,12 @@ jobs:
                           time.sleep(0.4)
                       ranked = [sym for _, sym in sorted(moves, reverse=True)[:50]]
                       source = 'IEX snapshot estimate'
+                  if not hasattr(self, '_common'):
+                      url = 'https://paper-api.alpaca.markets/v2/assets?' + urlencode({'status':'active','asset_class':'us_equity'})
+                      with urlopen(Request(url, headers=self.headers), timeout=20) as r:
+                          assets = json.load(r)
+                      self._common = {a['symbol'] for a in assets if a.get('tradable') and a['symbol'].isalpha() and len(a['symbol']) <= 5 and not any(w in a.get('name','').lower() for w in (' warrant', ' right', ' unit', ' preferred'))}
+                  ranked = [s for s in ranked if s in self._common]
                   self._ranked = ranked
                   self._rank_time = time.monotonic()
                   LOG.info('Top gainers source=%s count=%d symbols=%s', source, len(ranked), ','.join(ranked))
@@ -244,7 +252,7 @@ jobs:
                           key = sym + ":" + sig["direction"] + ":" + sig["cross"]["t"]
                           if not db.execute("SELECT 1 FROM alerts WHERE id=?", (key,)).fetchone():
                               found.append((sym, key, sig, bars[-3:]))
-              LOG.info("Scan checked %d top gainers; %d new crossover candidates", len(symbols), len(found))
+              LOG.info("Scan checked %d top gainers; %d new breakout-retest candidates", len(symbols), len(found))
               if not found: return
               quotes = api.quotes([x[0] for x in found], feed)
               ranked = []
