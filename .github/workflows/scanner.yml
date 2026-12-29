@@ -11,6 +11,8 @@ concurrency:
   cancel-in-progress: false
 jobs:
   scan:
+    outputs:
+      resume: ${{ steps.worker.outputs.resume }}
     runs-on: ubuntu-latest
     timeout-minutes: 350
     steps:
@@ -27,6 +29,7 @@ jobs:
       - name: Install dependencies
         run: python -m pip install 'exchange-calendars>=4.5,<5' tzdata
       - name: Run paper scanner
+        id: worker
         env:
           ALPACA_KEY_ID: ${{ secrets.ALPACA_KEY_ID }}
           ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
@@ -322,6 +325,9 @@ jobs:
                           LOG.error("Scan failed: %s (HTTP status %s)", type(exc).__name__, getattr(exc, "code", None))
                   time.sleep(max(0, interval - (time.monotonic() - tick)))
               LOG.info("Worker checkpoint reached")
+              if datetime.now(UTC) < post_end:
+                  with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+                      output.write("resume=true\n")
 
           if __name__ == "__main__":
               main()
@@ -383,3 +389,15 @@ jobs:
         with:
           name: paper-tracker
           path: paper-tracker.csv
+
+  resume:
+    needs: scan
+    if: ${{ needs.scan.outputs.resume == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Start next scanner worker
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run scanner.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME"
