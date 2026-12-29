@@ -1,8 +1,8 @@
 name: Stock paper scanner
 on:
   schedule:
-    # Four-hour UTC checkpoints cover US extended hours across DST.
-    - cron: '0 0,4,8,12,16,20 * * *'
+    # Retry scheduling every 15 minutes; workers checkpoint every four hours.
+    - cron: '*/15 * * * *'
   workflow_dispatch:
 permissions:
   contents: read
