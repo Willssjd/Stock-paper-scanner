@@ -56,24 +56,18 @@ jobs:
               return datetime.fromisoformat(s.replace("Z", "+00:00")).astimezone(UTC)
 
           def signal(bars, mode='session', extended=False):
-              # Five-minute regular-session opening range, breakout, then retest.
-              if mode != 'session' or len(bars) < 5:
-                  return None
-              ts = [stamp(b['t']) for b in bars]
-              first = ts[0].astimezone(ET)
-              if not extended and (first.hour, first.minute) != (9, 30):
-                  return None
-              # Extended hours can have gaps in IEX prints. Require contiguous setup bars.
-              check_ts = ts[-5:] if extended else ts
-              if any(y-x != timedelta(minutes=5) for x,y in zip(check_ts, check_ts[1:])):
+              # Confirm a 9 EMA / session VWAP cross on completed 3-minute bars.
+              if mode != 'session' or len(bars) < 10:
                   return None
               try:
-                  if float(bars[-1]['c']) < 2 or float(bars[-2]['c'])*float(bars[-2]['v']) < 100000:
+                  ts = [stamp(b['t']) for b in bars]
+                  # Missing bars make the cross and volume comparison unreliable.
+                  recent_ts = ts[-7:]
+                  if any(y-x != timedelta(minutes=3) for x,y in zip(recent_ts, recent_ts[1:])):
                       return None
-                  range_bars = bars[-5:-2] if extended else bars[:3]
-                  high = max(float(b['h']) for b in range_bars)
-                  low = min(float(b['l']) for b in range_bars)
-                  if low <= 0 or high <= low:
+                  if not extended and ts[0].astimezone(ET).strftime('%H:%M') != '09:30':
+                      return None
+                  if float(bars[-1]['c']) < 2 or float(bars[-1]['c'])*float(bars[-1]['v']) < 100000:
                       return None
                   points = []
                   ema = None
@@ -86,31 +80,21 @@ jobs:
                       pv += vw*v
                       volume += v
                       points.append({'t': b['t'], 'c': c, 'v': v, 'ema': ema, 'vwap': pv/volume})
-                  prev, breakout, retest = points[-3:]
-                  if len(bars)-2 < 3:
+                  previous, current = points[-2:]
+                  prior_volume = [p['v'] for p in points[-6:-1]]
+                  ratio = current['v'] / (sum(prior_volume)/5)
+                  if current['v'] <= max(prior_volume):
                       return None
-                  baseline = sum(p['v'] for p in points[max(0,len(points)-7):-2])
-                  n = len(points[max(0,len(points)-7):-2])
-                  ratio = breakout['v'] / (baseline/n)
-                  if ratio < 1.5:
-                      return None
-                  b = bars[-1]
-                  for direction, sign, level in [('LONG',1,high),('SHORT',-1,low)]:
-                      if sign*(prev['c']-level) > 0 or sign*(breakout['c']-level) <= 0:
+                  for direction, sign in [('LONG', 1), ('SHORT', -1)]:
+                      if sign*(previous['ema']-previous['vwap']) > 0 or sign*(current['ema']-current['vwap']) <= 0:
                           continue
-                      # Require a retest near the boundary and a close back outside.
-                      touch = float(b['l'] if sign == 1 else b['h'])
-                      if abs(touch/level-1) > .0015:
+                      if sign*(current['c']-current['ema']) <= 0 or sign*(current['c']-current['vwap']) <= 0:
                           continue
-                      if not (sign*(retest['c']-level) > 0 and
-                              sign*(retest['c']-retest['ema']) > 0 and
-                              sign*(retest['ema']-retest['vwap']) > 0 and
-                              sign*(retest['c']-breakout['c']) >= -abs(level)*.002):
+                      if sign*(current['c']/current['vwap']-1) > .02:
                           continue
-                      if not 0 <= sign*(retest['c']/level-1) <= .01:
-                          continue
-                      return {'direction':direction, 'cross':breakout, 'confirm':retest,
-                              'volume_ratio':ratio, 'level':level, 'retest_extreme':touch}
+                      return {'direction': direction, 'cross': current, 'confirm': current,
+                              'volume_ratio': ratio, 'level': current['vwap'],
+                              'retest_extreme': float(bars[-1]['l'] if sign == 1 else bars[-1]['h'])}
               except (KeyError, TypeError, ValueError, ZeroDivisionError):
                   return None
               return None
@@ -119,7 +103,7 @@ jobs:
               sign = 1 if sig['direction'] == 'LONG' else -1
               level = sig['level']
               distance = sign*(price/level-1)
-              if not 0 <= distance <= .01:
+              if not 0 <= distance <= .02:
                   return None
               if sign*(price-sig['confirm']['ema']) <= 0 or sign*(price-sig['confirm']['vwap']) <= 0:
                   return None
@@ -181,7 +165,7 @@ jobs:
                   result = {}
                   token = None
                   while True:
-                      params = {"symbols": ",".join(symbols), "timeframe": "5Min",
+                      params = {"symbols": ",".join(symbols), "timeframe": "3Min",
                                 "start": start.isoformat(), "end": end.isoformat(),
                                 "feed": feed, "adjustment": "raw", "limit": 10000, "sort": "asc"}
                       if token: params["page_token"] = token
@@ -217,7 +201,7 @@ jobs:
                   start, end = stamp(entered), min(now-timedelta(seconds=10), stamp(deadline))
                   if end <= start: continue
                   bars = api.bars([sym], start, end, feed).get(sym, [])
-                  bars = [b for b in bars if stamp(b["t"]) >= start and stamp(b["t"])+timedelta(minutes=5) <= end]
+                  bars = [b for b in bars if stamp(b["t"]) >= start and stamp(b["t"])+timedelta(minutes=3) <= end]
                   outcome = None
                   for b in bars:
                       long = side == "LONG"
@@ -248,8 +232,8 @@ jobs:
                   batch = symbols[i:i+40]
                   allbars = api.bars(batch, session_open, cutoff, feed)
                   for sym, raw in allbars.items():
-                      bars = [b for b in raw if session_open <= stamp(b["t"]) and stamp(b["t"])+timedelta(minutes=5) <= cutoff]
-                      if not bars or now - (stamp(bars[-1]["t"])+timedelta(minutes=5)) > timedelta(seconds=360):
+                      bars = [b for b in raw if session_open <= stamp(b["t"]) and stamp(b["t"])+timedelta(minutes=3) <= cutoff]
+                      if not bars or now - (stamp(bars[-1]["t"])+timedelta(minutes=3)) > timedelta(seconds=240):
                           continue
                       try: sig = signal(bars, mode, extended=session_name != "REG")
                       except (ValueError, KeyError, ZeroDivisionError): continue
@@ -257,7 +241,7 @@ jobs:
                           key = sym + ":" + sig["direction"] + ":" + sig["cross"]["t"]
                           if not db.execute("SELECT 1 FROM alerts WHERE id=?", (key,)).fetchone():
                               found.append((sym, key, sig, bars[-3:]))
-              LOG.info("%s scan checked %d top gainers; %d new breakout-retest candidates", session_name, len(symbols), len(found))
+              LOG.info("%s scan checked %d top gainers; %d new EMA/VWAP cross candidates", session_name, len(symbols), len(found))
               if not found: return
               quotes = api.quotes([x[0] for x in found], feed)
               ranked = []
@@ -275,7 +259,7 @@ jobs:
                       ranked.append((sig["volume_ratio"]/(1+100*spread), sym, key, sig, plan, spread))
                   except (KeyError, ValueError, ZeroDivisionError): continue
               for _, sym, key, sig, plan, spread in sorted(ranked, reverse=True):
-                  msg = (f'{sym} {sig["direction"]} PAPER {session_name} IEX | breakout {sig["cross"]["t"]} UTC | '
+                  msg = (f'{sym} {sig["direction"]} PAPER {session_name} IEX | cross {sig["cross"]["t"]} UTC | '
                          f'EMA {sig["confirm"]["ema"]:.4f} VWAP {sig["confirm"]["vwap"]:.4f} ({mode}) | '
                          f'vol {sig["volume_ratio"]:.2f}x | spread {spread*100:.2f}% | {plan}. '
                          'Quote reference only; short borrow unverified. No order placed.')
@@ -331,7 +315,7 @@ jobs:
                       return
                   window = ("PRE", pre, op) if now < op else (("REG", op, cl) if now < cl else ("POST", cl, post_end))
                   label, window_open, window_close = window
-                  if now >= window_open + timedelta(minutes=5, seconds=10):
+                  if now >= window_open + timedelta(minutes=3, seconds=10):
                       try:
                           scan(api, db, now, window_open, window_close, label)
                       except Exception as exc:
