@@ -1,10 +1,8 @@
 name: Stock paper scanner
 on:
   schedule:
-    # UTC starts cover US daylight saving time; serialized jobs bridge the session.
-    - cron: '30 13 * * 1-5'
-    - cron: '45 18 * * 1-5'
-    - cron: '45 19 * * 1-5'
+    # Four-hour UTC checkpoints cover US extended hours across DST.
+    - cron: '0 0,4,8,12,16,20 * * *'
   workflow_dispatch:
 permissions:
   contents: read
@@ -38,7 +36,7 @@ jobs:
           VWAP_MODE: session
           POLL_SECONDS: '30'
           GAINER_LIMIT: '150'
-          RUN_SECONDS: '19800'
+          RUN_SECONDS: '15000'
           STATE_DB: scanner_orb_v1.sqlite3
         run: |
           test -n "$ALPACA_KEY_ID" && test -n "$ALPACA_SECRET_KEY" && test -n "$TELEGRAM_BOT_TOKEN" && test -n "$TELEGRAM_CHAT_ID" || { echo "Missing required repository secrets"; exit 1; }
@@ -57,21 +55,24 @@ jobs:
           def stamp(s):
               return datetime.fromisoformat(s.replace("Z", "+00:00")).astimezone(UTC)
 
-          def signal(bars, mode='session'):
+          def signal(bars, mode='session', extended=False):
               # Five-minute regular-session opening range, breakout, then retest.
               if mode != 'session' or len(bars) < 5:
                   return None
               ts = [stamp(b['t']) for b in bars]
               first = ts[0].astimezone(ET)
-              if (first.hour, first.minute) != (9, 30):
+              if not extended and (first.hour, first.minute) != (9, 30):
                   return None
-              if any(y-x != timedelta(minutes=5) for x,y in zip(ts, ts[1:])):
+              # Extended hours can have gaps in IEX prints. Require contiguous setup bars.
+              check_ts = ts[-5:] if extended else ts
+              if any(y-x != timedelta(minutes=5) for x,y in zip(check_ts, check_ts[1:])):
                   return None
               try:
                   if float(bars[-1]['c']) < 2 or float(bars[-2]['c'])*float(bars[-2]['v']) < 100000:
                       return None
-                  high = max(float(b['h']) for b in bars[:3])
-                  low = min(float(b['l']) for b in bars[:3])
+                  range_bars = bars[-5:-2] if extended else bars[:3]
+                  high = max(float(b['h']) for b in range_bars)
+                  low = min(float(b['l']) for b in range_bars)
                   if low <= 0 or high <= low:
                       return None
                   points = []
@@ -234,7 +235,7 @@ jobs:
                                  (label, price, ret*100, key))
                       db.commit()
 
-          def scan(api, db, now, session_open, session_close):
+          def scan(api, db, now, session_open, session_close, session_name="REG"):
               feed = os.getenv("DATA_FEED", "iex")
               if feed != "iex": raise ValueError("Free edition requires DATA_FEED=iex")
               mode = os.getenv("VWAP_MODE", "session")
@@ -250,13 +251,13 @@ jobs:
                       bars = [b for b in raw if session_open <= stamp(b["t"]) and stamp(b["t"])+timedelta(minutes=5) <= cutoff]
                       if not bars or now - (stamp(bars[-1]["t"])+timedelta(minutes=5)) > timedelta(seconds=360):
                           continue
-                      try: sig = signal(bars, mode)
+                      try: sig = signal(bars, mode, extended=session_name != "REG")
                       except (ValueError, KeyError, ZeroDivisionError): continue
                       if sig:
                           key = sym + ":" + sig["direction"] + ":" + sig["cross"]["t"]
                           if not db.execute("SELECT 1 FROM alerts WHERE id=?", (key,)).fetchone():
                               found.append((sym, key, sig, bars[-3:]))
-              LOG.info("Scan checked %d top gainers; %d new breakout-retest candidates", len(symbols), len(found))
+              LOG.info("%s scan checked %d top gainers; %d new breakout-retest candidates", session_name, len(symbols), len(found))
               if not found: return
               quotes = api.quotes([x[0] for x in found], feed)
               ranked = []
@@ -274,7 +275,7 @@ jobs:
                       ranked.append((sig["volume_ratio"]/(1+100*spread), sym, key, sig, plan, spread))
                   except (KeyError, ValueError, ZeroDivisionError): continue
               for _, sym, key, sig, plan, spread in sorted(ranked, reverse=True):
-                  msg = (f'{sym} {sig["direction"]} PAPER ORB V1 IEX | breakout {sig["cross"]["t"]} UTC | '
+                  msg = (f'{sym} {sig["direction"]} PAPER {session_name} IEX | breakout {sig["cross"]["t"]} UTC | '
                          f'EMA {sig["confirm"]["ema"]:.4f} VWAP {sig["confirm"]["vwap"]:.4f} ({mode}) | '
                          f'vol {sig["volume_ratio"]:.2f}x | spread {spread*100:.2f}% | {plan}. '
                          'Quote reference only; short borrow unverified. No order placed.')
@@ -297,31 +298,46 @@ jobs:
               db.execute("CREATE TABLE IF NOT EXISTS alerts (id TEXT PRIMARY KEY, message TEXT)")
               db.execute("CREATE TABLE IF NOT EXISTS paper (id TEXT PRIMARY KEY,symbol TEXT,side TEXT,entered TEXT,entry REAL,stop REAL,target REAL,deadline TEXT,outcome TEXT,exit_price REAL,return_pct REAL)")
               now = datetime.now(UTC)
-              date = pd.Timestamp(now.astimezone(ET).date())
+              local_date = now.astimezone(ET).date()
+              date = pd.Timestamp(local_date)
               if not cal.is_session(date):
-                  LOG.info("Market holiday; no session")
+                  LOG.info("Market holiday or weekend; no session")
                   return
               op = cal.session_open(date).to_pydatetime()
               cl = cal.session_close(date).to_pydatetime()
-              if now >= cl or now < op - timedelta(minutes=65):
-                  LOG.info("Outside session window; exiting")
+              pre = datetime.combine(local_date, daytime(4), tzinfo=ET).astimezone(UTC)
+              # End four hours after the regular close, including early-close days.
+              post_end = cl + timedelta(hours=4)
+              if now < pre - timedelta(minutes=75) or now >= post_end + timedelta(seconds=15):
+                  LOG.info("Outside extended session window; exiting")
                   return
-              end_time = time.monotonic() + int(os.getenv("RUN_SECONDS", "19800"))
+              # Stop shortly after the next scheduled four-hour checkpoint.
+              next_checkpoint = (int(now.timestamp()) // 14400 + 1) * 14400
+              duration = min(int(os.getenv("RUN_SECONDS", "15000")), max(1, next_checkpoint + 90 - now.timestamp()))
+              end_time = time.monotonic() + duration
               interval = max(5, int(os.getenv("POLL_SECONDS", "30")))
-              LOG.info("Session worker started; market close %s", cl.isoformat())
+              LOG.info("Extended-hours worker: pre=%s open=%s close=%s post_end=%s", pre, op, cl, post_end)
               while time.monotonic() < end_time:
                   tick = time.monotonic()
                   now = datetime.now(UTC)
-                  if now >= cl:
-                      LOG.info("Market closed; session worker exiting")
-                      return
-                  if now >= op:
+                  if now >= post_end:
+                      if now < post_end + timedelta(seconds=15):
+                          time.sleep(15)
                       try:
-                          scan(api, db, now, op, cl)
+                          settle(api, db, datetime.now(UTC), os.getenv("DATA_FEED", "iex"))
+                      except Exception as exc:
+                          LOG.error("Final settlement failed: %s", type(exc).__name__)
+                      LOG.info("Extended session ended; exiting")
+                      return
+                  window = ("PRE", pre, op) if now < op else (("REG", op, cl) if now < cl else ("POST", cl, post_end))
+                  label, window_open, window_close = window
+                  if now >= window_open + timedelta(minutes=5, seconds=10):
+                      try:
+                          scan(api, db, now, window_open, window_close, label)
                       except Exception as exc:
                           LOG.error("Scan failed: %s (HTTP status %s)", type(exc).__name__, getattr(exc, "code", None))
                   time.sleep(max(0, interval - (time.monotonic() - tick)))
-              LOG.info("Session worker reached its time limit")
+              LOG.info("Worker checkpoint reached")
 
           if __name__ == "__main__":
               main()
