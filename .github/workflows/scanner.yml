@@ -45,6 +45,7 @@ jobs:
           test -n "$ALPACA_KEY_ID" && test -n "$ALPACA_SECRET_KEY" && test -n "$TELEGRAM_BOT_TOKEN" && test -n "$TELEGRAM_CHAT_ID" || { echo "Missing required repository secrets"; exit 1; }
           cat > scanner.py <<'SCANNER_PY'
           import os, json, time, sqlite3, logging
+          from collections import Counter
           from datetime import datetime, timedelta, timezone, time as daytime
           from zoneinfo import ZoneInfo
           from urllib.request import Request, urlopen
@@ -58,20 +59,23 @@ jobs:
           def stamp(s):
               return datetime.fromisoformat(s.replace("Z", "+00:00")).astimezone(UTC)
 
-          def signal(bars, mode='session', extended=False):
+          def signal(bars, mode='session', extended=False, rejects=None):
+              def reject(reason):
+                  if rejects is not None: rejects[reason] += 1
+                  return None
               # Confirm a 9 EMA / session VWAP cross on completed 3-minute bars.
               if mode != 'session' or len(bars) < 10:
-                  return None
+                  return reject('insufficient_bars_or_mode')
               try:
                   ts = [stamp(b['t']) for b in bars]
                   # Missing bars make the cross and volume comparison unreliable.
                   recent_ts = ts[-7:]
                   if any(y-x != timedelta(minutes=3) for x,y in zip(recent_ts, recent_ts[1:])):
-                      return None
+                      return reject('missing_recent_bars')
                   if not extended and ts[0].astimezone(ET).strftime('%H:%M') != '09:30':
-                      return None
+                      return reject('missing_session_open')
                   if float(bars[-1]['c']) < 2 or float(bars[-1]['c'])*float(bars[-1]['v']) < 100000:
-                      return None
+                      return reject('price_or_dollar_volume')
                   points = []
                   ema = None
                   pv = volume = 0.0
@@ -83,23 +87,30 @@ jobs:
                       pv += vw*v
                       volume += v
                       points.append({'t': b['t'], 'c': c, 'v': v, 'ema': ema, 'vwap': pv/volume})
-                  previous, current = points[-2:]
+                  current = points[-1]
                   prior_volume = [p['v'] for p in points[-6:-1]]
                   ratio = current['v'] / (sum(prior_volume)/5)
                   if current['v'] <= max(prior_volume):
-                      return None
+                      return reject('volume_not_above_previous_five')
+                  # Allow confirmation on the cross bar or either of the next two closed bars.
+                  # The EMA must remain on the correct side of session VWAP throughout.
                   for direction, sign in [('LONG', 1), ('SHORT', -1)]:
-                      if sign*(previous['ema']-previous['vwap']) > 0 or sign*(current['ema']-current['vwap']) <= 0:
-                          continue
-                      if sign*(current['c']-current['ema']) <= 0 or sign*(current['c']-current['vwap']) <= 0:
-                          continue
-                      if sign*(current['c']/current['vwap']-1) > .02:
-                          continue
-                      return {'direction': direction, 'cross': current, 'confirm': current,
-                              'volume_ratio': ratio, 'level': current['vwap'],
-                              'retest_extreme': float(bars[-1]['l'] if sign == 1 else bars[-1]['h'])}
+                      for j in range(len(points)-1, max(0, len(points)-4), -1):
+                          before, cross = points[j-1], points[j]
+                          if sign*(before['ema']-before['vwap']) > 0 or sign*(cross['ema']-cross['vwap']) <= 0:
+                              continue
+                          if any(sign*(p['ema']-p['vwap']) <= 0 for p in points[j:]):
+                              continue
+                          if sign*(current['c']-current['ema']) <= 0 or sign*(current['c']-current['vwap']) <= 0:
+                              continue
+                          if sign*(current['c']/current['vwap']-1) > .02:
+                              continue
+                          return {'direction': direction, 'cross': cross, 'confirm': current,
+                                  'volume_ratio': ratio, 'level': current['vwap'],
+                                  'retest_extreme': float(bars[-1]['l'] if sign == 1 else bars[-1]['h'])}
+                  return reject('no_recent_confirmed_cross')
               except (KeyError, TypeError, ValueError, ZeroDivisionError):
-                  return None
+                  return reject('invalid_bar_data')
               return None
 
           def entry_plan(sig, price, recent):
@@ -231,6 +242,7 @@ jobs:
               # Use bars only after their full interval plus a small publication buffer.
               cutoff = now - timedelta(seconds=10)
               found = []
+              rejects = Counter()
               for i in range(0, len(symbols), 40):
                   batch = symbols[i:i+40]
                   allbars = api.bars(batch, session_open, cutoff, feed)
@@ -238,13 +250,14 @@ jobs:
                       bars = [b for b in raw if session_open <= stamp(b["t"]) and stamp(b["t"])+timedelta(minutes=3) <= cutoff]
                       if not bars or now - (stamp(bars[-1]["t"])+timedelta(minutes=3)) > timedelta(seconds=240):
                           continue
-                      try: sig = signal(bars, mode, extended=session_name != "REG")
+                      try: sig = signal(bars, mode, extended=session_name != "REG", rejects=rejects)
                       except (ValueError, KeyError, ZeroDivisionError): continue
                       if sig:
                           key = sym + ":" + sig["direction"] + ":" + sig["cross"]["t"]
                           if not db.execute("SELECT 1 FROM alerts WHERE id=?", (key,)).fetchone():
                               found.append((sym, key, sig, bars[-3:]))
               LOG.info("%s scan checked %d top gainers; %d new EMA/VWAP cross candidates", session_name, len(symbols), len(found))
+              LOG.info("Signal rejections: %s", dict(rejects))
               if not found: return
               quotes = api.quotes([x[0] for x in found], feed)
               ranked = []
