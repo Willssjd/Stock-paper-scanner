@@ -113,6 +113,50 @@ jobs:
                   return reject('invalid_bar_data')
               return None
 
+          def reclaim_signal(bars, mode='session', extended=False):
+              # Experimental price/VWAP reclaim or rejection with an aligned 9 EMA.
+              if mode != 'session' or len(bars) < 10:
+                  return None
+              try:
+                  ts = [stamp(b['t']) for b in bars]
+                  if any(y-x != timedelta(minutes=3) for x,y in zip(ts[-7:], ts[-6:])):
+                      return None
+                  if not extended and ts[0].astimezone(ET).strftime('%H:%M') != '09:30':
+                      return None
+                  if float(bars[-1]['c']) < 2 or float(bars[-1]['c'])*float(bars[-1]['v']) < 100000:
+                      return None
+                  points = []
+                  ema = None
+                  pv = volume = 0.0
+                  for bar in bars:
+                      c, v, vw = float(bar['c']), float(bar['v']), float(bar['vw'])
+                      if min(c, v, vw) <= 0:
+                          return None
+                      ema = c if ema is None else 0.2*c + 0.8*ema
+                      pv += vw*v
+                      volume += v
+                      points.append({'t': bar['t'], 'c': c, 'v': v, 'ema': ema, 'vwap': pv/volume})
+                  previous, current = points[-2:]
+                  ratio = current['v'] / (sum(p['v'] for p in points[-6:-1])/5)
+                  if ratio <= 1:
+                      return None
+                  for direction, sign in [('LONG', 1), ('SHORT', -1)]:
+                      if sign*(previous['c']-previous['vwap']) > 0:
+                          continue
+                      if sign*(current['c']-current['vwap']) <= 0:
+                          continue
+                      if sign*(current['ema']-current['vwap']) <= 0 or sign*(current['ema']-previous['ema']) <= 0:
+                          continue
+                      if sign*(current['c']-current['ema']) <= 0 or sign*(current['c']/current['vwap']-1) > .02:
+                          continue
+                      return {'direction': direction, 'cross': current, 'confirm': current,
+                              'volume_ratio': ratio, 'level': current['vwap'],
+                              'retest_extreme': float(bars[-1]['l'] if sign == 1 else bars[-1]['h']),
+                              'setup': 'price_vwap_reclaim'}
+              except (KeyError, TypeError, ValueError, ZeroDivisionError):
+                  return None
+              return None
+
           def entry_plan(sig, price, recent):
               sign = 1 if sig['direction'] == 'LONG' else -1
               level = sig['level']
@@ -162,18 +206,22 @@ jobs:
                               trade = snap['latestTrade']; prev = float(snap['prevDailyBar']['c'])
                               if stamp(trade['t']).astimezone(ET).date() != today or prev <= 0: continue
                               change = float(trade['p']) / prev - 1
-                              if change > 0: moves.append((change, sym))
+                              if change != 0: moves.append((change, sym))
                           except (KeyError, TypeError, ValueError, ZeroDivisionError): continue
                       time.sleep(0.4)
                   limit = max(50, min(250, int(os.getenv('GAINER_LIMIT', '150'))))
-                  ranked = [sym for _, sym in sorted(moves, reverse=True)[:limit]]
-                  if not ranked:
+                  gainers = [sym for change, sym in sorted(moves, reverse=True) if change > 0][:limit]
+                  losers = [sym for change, sym in sorted(moves) if change < 0][:75]
+                  if not gainers and not losers:
                       LOG.warning('No fresh IEX gainers; using Alpaca movers fallback')
                       data = self.get('/v1beta1/screener/stocks/movers', {'top': 50})
-                      ranked = [x['symbol'] for x in data.get('gainers', []) if x.get('percent_change', 0) > 0 and x['symbol'] in self._assets]
+                      gainers = [x['symbol'] for x in data.get('gainers', []) if x['symbol'] in self._assets][:limit]
+                      losers = [x['symbol'] for x in data.get('losers', []) if x['symbol'] in self._assets][:75]
+                  self._gainers = set(gainers)
+                  ranked = list(dict.fromkeys(gainers + losers))
                   self._ranked = ranked
                   self._rank_time = time.monotonic()
-                  LOG.info('Top gainers source=IEX snapshots count=%d universe=%d failed_batches=%d symbols=%s', len(ranked), len(self._assets), failed, ','.join(ranked))
+                  LOG.info('Movers IEX/fallback gainers=%d losers=%d universe=%d failed_batches=%d', len(gainers), len(losers), len(self._assets), failed)
                   return ranked
               def bars(self, symbols, start, end, feed):
                   result = {}
@@ -250,32 +298,49 @@ jobs:
                       bars = [b for b in raw if session_open <= stamp(b["t"]) and stamp(b["t"])+timedelta(minutes=3) <= cutoff]
                       if not bars or now - (stamp(bars[-1]["t"])+timedelta(minutes=3)) > timedelta(seconds=240):
                           continue
-                      try: sig = signal(bars, mode, extended=session_name != "REG", rejects=rejects)
+                      try:
+                          sig = signal(bars, mode, extended=session_name != "REG", rejects=rejects)
+                          if sig: sig["setup"] = "ema_vwap_cross"
+                          else: sig = reclaim_signal(bars, mode, extended=session_name != "REG")
                       except (ValueError, KeyError, ZeroDivisionError): continue
+                      if sig and sig["direction"] == "LONG" and sym not in api._gainers:
+                          rejects["long_not_top_gainer"] += 1
+                          continue
                       if sig:
                           key = sym + ":" + sig["direction"] + ":" + sig["cross"]["t"]
                           if not db.execute("SELECT 1 FROM alerts WHERE id=?", (key,)).fetchone():
                               found.append((sym, key, sig, bars[-3:]))
-              LOG.info("%s scan checked %d top gainers; %d new EMA/VWAP cross candidates", session_name, len(symbols), len(found))
+              LOG.info("%s scan checked %d movers; %d new setup candidates", session_name, len(symbols), len(found))
               LOG.info("Signal rejections: %s", dict(rejects))
               if not found: return
               quotes = api.quotes([x[0] for x in found], feed)
+              quote_now = datetime.now(UTC)
               ranked = []
+              quote_rejects = Counter()
               for sym, key, sig, recent in found:
                   q = quotes.get(sym, {})
                   try:
                       bid, ask = float(q["bp"]), float(q["ap"])
-                      age = (now-stamp(q["t"])).total_seconds()
-                      if bid <= 0 or ask < bid or age < -5 or age > 60: continue
+                      age = (quote_now-stamp(q["t"])).total_seconds()
+                      if bid <= 0 or ask < bid or age < -5 or age > 60:
+                          quote_rejects["invalid_or_stale_quote"] += 1
+                          continue
                       spread = (ask-bid)/((ask+bid)/2)
-                      if spread > .005: continue
+                      if spread > .005:
+                          quote_rejects["spread"] += 1
+                          continue
                       price = ask if sig["direction"] == "LONG" else bid
                       plan = entry_plan(sig, price, recent)
-                      if not plan: continue
+                      if not plan:
+                          quote_rejects["entry_plan"] += 1
+                          continue
                       ranked.append((sig["volume_ratio"]/(1+100*spread), sym, key, sig, plan, spread))
-                  except (KeyError, ValueError, ZeroDivisionError): continue
+                  except (KeyError, ValueError, ZeroDivisionError):
+                      quote_rejects["missing_quote"] += 1
+                      continue
+              LOG.info("Quote rejections: %s", dict(quote_rejects))
               for _, sym, key, sig, plan, spread in sorted(ranked, reverse=True):
-                  msg = (f'{sym} {sig["direction"]} PAPER {session_name} IEX | cross {sig["cross"]["t"]} UTC | '
+                  msg = (f'{sym} {sig["direction"]} PAPER {session_name} IEX | {sig["setup"]} {sig["cross"]["t"]} UTC | '
                          f'EMA {sig["confirm"]["ema"]:.4f} VWAP {sig["confirm"]["vwap"]:.4f} ({mode}) | '
                          f'vol {sig["volume_ratio"]:.2f}x | spread {spread*100:.2f}% | {plan}. '
                          'Quote reference only; short borrow unverified. No order placed.')
