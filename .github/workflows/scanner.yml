@@ -223,11 +223,11 @@ jobs:
                   self._rank_time = time.monotonic()
                   LOG.info('Movers IEX/fallback gainers=%d losers=%d universe=%d failed_batches=%d', len(gainers), len(losers), len(self._assets), failed)
                   return ranked
-              def bars(self, symbols, start, end, feed):
+              def bars(self, symbols, start, end, feed, timeframe="3Min"):
                   result = {}
                   token = None
                   while True:
-                      params = {"symbols": ",".join(symbols), "timeframe": "3Min",
+                      params = {"symbols": ",".join(symbols), "timeframe": timeframe,
                                 "start": start.isoformat(), "end": end.isoformat(),
                                 "feed": feed, "adjustment": "raw", "limit": 10000, "sort": "asc"}
                       if token: params["page_token"] = token
@@ -255,30 +255,52 @@ jobs:
                   LOG.error("Telegram delivery failed (%s)", type(exc).__name__)
                   return False
 
+          def evaluate_exit(bars, start, end, side, stop, target, expired):
+              # Minute bars cannot establish the ordering within the entry minute.
+              minute = timedelta(minutes=1)
+              cursor = start.replace(second=0, microsecond=0)
+              by_time = {stamp(b['t']): b for b in bars}
+              while cursor + minute <= end:
+                  b = by_time.get(cursor)
+                  if b is None:
+                      return ('UNVERIFIED', None) if expired else None
+                  long = side == 'LONG'
+                  hit_stop = float(b['l']) <= stop if long else float(b['h']) >= stop
+                  hit_target = float(b['h']) >= target if long else float(b['l']) <= target
+                  if hit_stop or hit_target:
+                      if cursor < start:
+                          return ('UNVERIFIED', None)
+                      opening = float(b['o'])
+                      if (opening <= stop if long else opening >= stop):
+                          return ('STOP', opening)
+                      if (opening >= target if long else opening <= target):
+                          return ('TARGET', target)
+                      if hit_stop:
+                          return ('STOP', stop)
+                      return ('TARGET', target)
+                  cursor += minute
+              if expired:
+                  if cursor != end or cursor <= start or cursor-minute not in by_time:
+                      return ('UNVERIFIED', None)
+                  return ('TIME', float(by_time[cursor-minute]['c']))
+              return None
+
           def settle(api, db, now, feed):
-              # Paper outcomes use conservative stop-first ordering for ambiguous bars.
               for key, sym, side, entered, entry, stop, target, deadline in db.execute(
                   "SELECT id,symbol,side,entered,entry,stop,target,deadline FROM paper WHERE outcome IS NULL"
               ).fetchall():
-                  start, end = stamp(entered), min(now-timedelta(seconds=10), stamp(deadline))
+                  start, due = stamp(entered), stamp(deadline)
+                  # Allow late trades to update the most recent minute bar.
+                  end = min(now-timedelta(seconds=60), due)
                   if end <= start: continue
-                  bars = api.bars([sym], start, end, feed).get(sym, [])
-                  bars = [b for b in bars if stamp(b["t"]) >= start and stamp(b["t"])+timedelta(minutes=3) <= end]
-                  outcome = None
-                  for b in bars:
-                      long = side == "LONG"
-                      hit_stop = float(b["l"]) <= stop if long else float(b["h"]) >= stop
-                      hit_target = float(b["h"]) >= target if long else float(b["l"]) <= target
-                      if hit_stop or hit_target:
-                          outcome = ("STOP", stop) if hit_stop else ("TARGET", target)
-                          break
-                  if outcome is None and now >= stamp(deadline)+timedelta(seconds=10) and bars:
-                      outcome = ("TIME", float(bars[-1]["c"]))
+                  expired = now >= due+timedelta(seconds=60)
+                  bars = api.bars([sym], start.replace(second=0, microsecond=0), end, feed, timeframe='1Min').get(sym, [])
+                  outcome = evaluate_exit(bars, start, end, side, stop, target, expired)
                   if outcome:
                       label, price = outcome
-                      ret = (price/entry-1) * (1 if side == "LONG" else -1)
+                      ret = (price/entry-1) * (1 if side == 'LONG' else -1) if price is not None else None
                       db.execute("UPDATE paper SET outcome=?, exit_price=?, return_pct=? WHERE id=?",
-                                 (label, price, ret*100, key))
+                                 (label, price, ret*100 if ret is not None else None, key))
                       db.commit()
 
           def scan(api, db, now, session_open, session_close, session_name="REG"):
@@ -351,9 +373,10 @@ jobs:
                   LOG.info(msg)
                   if send_alert(msg):
                       db.execute("INSERT OR IGNORE INTO alerts VALUES (?,?)", (key, msg))
-                      deadline = min(now + timedelta(minutes=30), session_close)
+                      entry_time = quote_now
+                      deadline = min(entry_time.replace(second=0, microsecond=0) + timedelta(minutes=30), session_close)
                       db.execute("INSERT OR IGNORE INTO paper (id,symbol,side,entered,entry,stop,target,deadline) VALUES (?,?,?,?,?,?,?,?)",
-                                 (key,sym,sig["direction"],now.isoformat(),plan["entry_reference"],
+                                 (key,sym,sig["direction"],entry_time.isoformat(),plan["entry_reference"],
                                   plan["stop_reference"],plan["target_2R"],deadline.isoformat()))
                       db.commit()
 
@@ -390,8 +413,8 @@ jobs:
                   tick = time.monotonic()
                   now = datetime.now(UTC)
                   if now >= post_end:
-                      if now < post_end + timedelta(seconds=15):
-                          time.sleep(15)
+                      if now < post_end + timedelta(seconds=65):
+                          time.sleep((post_end + timedelta(seconds=65) - now).total_seconds())
                       try:
                           settle(api, db, datetime.now(UTC), os.getenv("DATA_FEED", "iex"))
                       except Exception as exc:
@@ -419,7 +442,20 @@ jobs:
               assert entry_plan(dict(long, retest_extreme=100.15), 100.2, [], .001) is None
               assert entry_plan(short, 99.8, [], .004) is None
 
+          def test_exit_tracking():
+              t = datetime(2026, 1, 5, 15, 0, tzinfo=UTC)
+              def bar(offset, o=100, h=101, l=99, c=100):
+                  return dict(t=(t+timedelta(minutes=offset)).isoformat(), o=o, h=h, l=l, c=c)
+              end = t+timedelta(minutes=2)
+              assert evaluate_exit([bar(0), bar(1, h=104)], t, end, 'LONG', 98, 103, True) == ('TARGET', 103)
+              assert evaluate_exit([bar(0, h=104, l=97)], t, end, 'LONG', 98, 103, True) == ('STOP', 98)
+              assert evaluate_exit([bar(0, h=104)], t+timedelta(seconds=20), end, 'LONG', 98, 103, True)[0] == 'UNVERIFIED'
+              assert evaluate_exit([bar(1)], t, end, 'LONG', 98, 103, True)[0] == 'UNVERIFIED'
+              assert evaluate_exit([bar(0), bar(1)], t, end, 'LONG', 98, 103, True) == ('TIME', 100)
+              assert evaluate_exit([bar(0, o=105, h=106, l=104)], t, end, 'SHORT', 103, 97, False) == ('STOP', 105)
+
           if __name__ == "__main__":
+              test_exit_tracking()
               test_entry_risk()
               main()
           SCANNER_PY
@@ -441,7 +477,8 @@ jobs:
               raise SystemExit(0)
           db = sqlite3.connect(f'file:{path}?mode=ro', uri=True)
           rows = db.execute('SELECT id,symbol,side,entered,entry,stop,target,deadline,outcome,exit_price,return_pct FROM paper ORDER BY entered,id').fetchall()
-          closed = [r for r in rows if r[8] is not None and r[10] is not None]
+          closed = [r for r in rows if r[10] is not None]
+          unknown = sum(r[8] == "UNVERIFIED" for r in rows)
           wins = sum(r[10] > 0 for r in closed)
           losses = sum(r[10] < 0 for r in closed)
           flat = len(closed) - wins - losses
@@ -459,7 +496,7 @@ jobs:
           nl = chr(10)
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as f:
               f.write('## Paper-trade tracker' + nl + nl)
-              f.write(f'Closed **{len(closed)}** · Wins **{wins}** · Losses **{losses}** · Flat **{flat}** · Open **{len(rows)-len(closed)}**' + nl + nl)
+              f.write(f'Closed **{len(closed)}** · Wins **{wins}** · Losses **{losses}** · Flat **{flat}** · Open **{sum(r[8] is None for r in rows)}** · Unverified **{unknown}**' + nl + nl)
               rate = f'{100*wins/len(closed):.1f}%' if closed else 'N/A'
               avg = f'{sum(r[10] for r in closed)/len(closed):+.2f}%' if closed else 'N/A'
               total = f'{sum(rr):+.2f}' if rr else 'N/A'
@@ -471,7 +508,7 @@ jobs:
                   m = r_multiple(r)
                   rtext = f'{m:+.2f}' if m is not None else '—'
                   f.write(f'| {r[1]} | {r[2]} | {r[4]:.4f} | {r[5]:.4f} | {r[6]:.4f} | {r[8] or "OPEN"} | {ret} | {rtext} |' + nl)
-              f.write(nl + 'Paper estimates use IEX bars and reference prices. Same-bar stop/target ties count as stops. Fees, slippage and actual fills are excluded.' + nl)
+              f.write(nl + 'New outcomes use 1-minute IEX bars. Entry-minute touches and missing bars are unverified. Same-minute ties count as stops. Older outcomes retain the prior 3-minute method. Fees, slippage and actual fills are excluded.' + nl)
               f.write(nl + '### Historical reference (excluded from metrics)' + nl + 'SPPL LONG · Dec 28 · Entry reference $3.07 · Stop $2.97 · Target $3.27. Target hit reported by user; execution and stop order unverified.' + nl)
           PY
       - name: Upload paper tracker CSV
