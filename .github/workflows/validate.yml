@@ -1,0 +1,34 @@
+name: Validate paper scanner
+on:
+  push:
+    paths:
+      - '.github/workflows/scanner.yml'
+      - '.github/workflows/validate.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Compile scanner and run synthetic tests
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          from textwrap import dedent
+          text = Path('.github/workflows/scanner.yml').read_text()
+          start = "          cat > scanner.py <<'SCANNER_PY'\n"
+          end = "          SCANNER_PY\n"
+          code = dedent(text.split(start, 1)[1].split(end, 1)[0])
+          scope = {'__name__': 'scanner_validation'}
+          exec(compile(code, 'scanner.py', 'exec'), scope)
+          scope['test_entry_risk']()
+          scope['test_exit_tracking']()
+          print('Scanner compilation and synthetic tests passed')
+          PY
