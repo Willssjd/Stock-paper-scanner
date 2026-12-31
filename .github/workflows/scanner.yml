@@ -157,7 +157,7 @@ jobs:
                   return None
               return None
 
-          def entry_plan(sig, price, recent):
+          def entry_plan(sig, price, recent, spread):
               sign = 1 if sig['direction'] == 'LONG' else -1
               level = sig['level']
               distance = sign*(price/level-1)
@@ -167,7 +167,7 @@ jobs:
                   return None
               stop = sig['retest_extreme'] - sign*level*.001
               risk = sign*(price-stop)
-              if risk <= 0 or risk/price > .03:
+              if risk <= 0 or risk/price > .03 or risk/price < max(.003, 3*spread):
                   return None
               return {'entry_reference':round(price,4), 'stop_reference':round(stop,4),
                       'target_2R':round(price+sign*2*risk,4), 'distance_pct':round(distance*100,2)}
@@ -326,11 +326,11 @@ jobs:
                           quote_rejects["invalid_or_stale_quote"] += 1
                           continue
                       spread = (ask-bid)/((ask+bid)/2)
-                      if spread > .005:
+                      if spread > .002:
                           quote_rejects["spread"] += 1
                           continue
                       price = ask if sig["direction"] == "LONG" else bid
-                      plan = entry_plan(sig, price, recent)
+                      plan = entry_plan(sig, price, recent, spread)
                       if not plan:
                           quote_rejects["entry_plan"] += 1
                           continue
@@ -340,6 +340,10 @@ jobs:
                       continue
               LOG.info("Quote rejections: %s", dict(quote_rejects))
               for _, sym, key, sig, plan, spread in sorted(ranked, reverse=True):
+                  last = db.execute("SELECT entered FROM paper WHERE symbol=? ORDER BY entered DESC LIMIT 1", (sym,)).fetchone()
+                  if last and datetime.now(UTC) - stamp(last[0]) < timedelta(minutes=30):
+                      LOG.info("Cooldown: %s", sym)
+                      continue
                   msg = (f'{sym} {sig["direction"]} PAPER {session_name} IEX | {sig["setup"]} {sig["cross"]["t"]} UTC | '
                          f'EMA {sig["confirm"]["ema"]:.4f} VWAP {sig["confirm"]["vwap"]:.4f} ({mode}) | '
                          f'vol {sig["volume_ratio"]:.2f}x | spread {spread*100:.2f}% | {plan}. '
@@ -407,7 +411,16 @@ jobs:
                   with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
                       output.write("resume=true\n")
 
+          def test_entry_risk():
+              long = {"direction":"LONG", "level":100, "confirm":{"ema":99.9,"vwap":100}, "retest_extreme":99.4}
+              short = {"direction":"SHORT", "level":100, "confirm":{"ema":100.1,"vwap":100}, "retest_extreme":100.6}
+              assert entry_plan(long, 100.2, [], .001) is not None
+              assert entry_plan(short, 99.8, [], .001) is not None
+              assert entry_plan(dict(long, retest_extreme=100.15), 100.2, [], .001) is None
+              assert entry_plan(short, 99.8, [], .004) is None
+
           if __name__ == "__main__":
+              test_entry_risk()
               main()
           SCANNER_PY
           python -u scanner.py
