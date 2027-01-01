@@ -375,9 +375,9 @@ jobs:
                       db.execute("INSERT OR IGNORE INTO alerts VALUES (?,?)", (key, msg))
                       entry_time = quote_now
                       deadline = min(entry_time.replace(second=0, microsecond=0) + timedelta(minutes=30), session_close)
-                      db.execute("INSERT OR IGNORE INTO paper (id,symbol,side,entered,entry,stop,target,deadline) VALUES (?,?,?,?,?,?,?,?)",
+                      db.execute("INSERT OR IGNORE INTO paper (id,symbol,side,entered,entry,stop,target,deadline,strategy_version) VALUES (?,?,?,?,?,?,?,?,?)",
                                  (key,sym,sig["direction"],entry_time.isoformat(),plan["entry_reference"],
-                                  plan["stop_reference"],plan["target_2R"],deadline.isoformat()))
+                                  plan["stop_reference"],plan["target_2R"],deadline.isoformat(),"risk_v2"))
                       db.commit()
 
           def main():
@@ -389,7 +389,15 @@ jobs:
               db = sqlite3.connect(os.getenv("STATE_DB", "scanner_orb_v1.sqlite3"))
               db.execute("CREATE TABLE IF NOT EXISTS alerts (id TEXT PRIMARY KEY, message TEXT)")
               db.execute("CREATE TABLE IF NOT EXISTS paper (id TEXT PRIMARY KEY,symbol TEXT,side TEXT,entered TEXT,entry REAL,stop REAL,target REAL,deadline TEXT,outcome TEXT,exit_price REAL,return_pct REAL)")
+              columns = {r[1] for r in db.execute("PRAGMA table_info(paper)")}
+              if "strategy_version" not in columns:
+                  db.execute("ALTER TABLE paper ADD COLUMN strategy_version TEXT DEFAULT 'legacy'")
+              db.commit()
               now = datetime.now(UTC)
+              try:
+                  settle(api, db, now, os.getenv("DATA_FEED", "iex"))
+              except Exception as exc:
+                  LOG.error("Pending settlement failed: %s", type(exc).__name__)
               local_date = now.astimezone(ET).date()
               date = pd.Timestamp(local_date)
               if not cal.is_session(date):
@@ -476,7 +484,9 @@ jobs:
               print('No paper state available.')
               raise SystemExit(0)
           db = sqlite3.connect(f'file:{path}?mode=ro', uri=True)
-          rows = db.execute('SELECT id,symbol,side,entered,entry,stop,target,deadline,outcome,exit_price,return_pct FROM paper ORDER BY entered,id').fetchall()
+          cols = {r[1] for r in db.execute('PRAGMA table_info(paper)')}
+          version = 'strategy_version' if 'strategy_version' in cols else "'legacy'"
+          rows = db.execute(f'SELECT id,symbol,side,entered,entry,stop,target,deadline,outcome,exit_price,return_pct,{version} FROM paper ORDER BY entered,id').fetchall()
           closed = [r for r in rows if r[10] is not None]
           unknown = sum(r[8] == "UNVERIFIED" for r in rows)
           wins = sum(r[10] > 0 for r in closed)
@@ -488,10 +498,10 @@ jobs:
               return ((r[9] - r[4]) * (1 if r[2] == 'LONG' else -1) / risk) if risk else None
           with open('paper-tracker.csv', 'w', newline='', encoding='utf-8') as f:
               w = csv.writer(f)
-              w.writerow(['signal_id','symbol','side','entered_utc','entry_reference','stop','target','deadline_utc','outcome','exit_reference','return_pct','R'])
+              w.writerow(['signal_id','symbol','side','entered_utc','entry_reference','stop','target','deadline_utc','outcome','exit_reference','return_pct','R','strategy_version'])
               for r in rows:
                   m = r_multiple(r)
-                  w.writerow([*r[:8], r[8] or 'OPEN', r[9], round(r[10], 4) if r[10] is not None else '', round(m, 3) if m is not None else ''])
+                  w.writerow([*r[:8], r[8] or 'OPEN', r[9], round(r[10], 4) if r[10] is not None else '', round(m, 3) if m is not None else '', r[11]])
           rr = [r_multiple(r) for r in closed if r_multiple(r) is not None]
           nl = chr(10)
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as f:
@@ -508,6 +518,11 @@ jobs:
                   m = r_multiple(r)
                   rtext = f'{m:+.2f}' if m is not None else '—'
                   f.write(f'| {r[1]} | {r[2]} | {r[4]:.4f} | {r[5]:.4f} | {r[6]:.4f} | {r[8] or "OPEN"} | {ret} | {rtext} |' + nl)
+              f.write(nl + '### Results by strategy version' + nl)
+              for v in sorted({r[11] or 'legacy' for r in rows}):
+                  group = [r for r in closed if (r[11] or 'legacy') == v]
+                  vr = [r_multiple(r) for r in group if r_multiple(r) is not None]
+                  f.write(f'{v} · {len(group)} closed · {sum(r[10] > 0 for r in group)} wins · {sum(r[10] < 0 for r in group)} losses · {sum(vr):+.2f}R' + nl)
               f.write(nl + 'New outcomes use 1-minute IEX bars. Entry-minute touches and missing bars are unverified. Same-minute ties count as stops. Older outcomes retain the prior 3-minute method. Fees, slippage and actual fills are excluded.' + nl)
               f.write(nl + '### Historical reference (excluded from metrics)' + nl + 'SPPL LONG · Dec 28 · Entry reference $3.07 · Stop $2.97 · Target $3.27. Target hit reported by user; execution and stop order unverified.' + nl)
           PY
